@@ -1,0 +1,1073 @@
+diff --git a/recipes/models/thinkingmachines/Inkling-2-Mini.yaml b/recipes/models/thinkingmachines/Inkling-2-Mini.yaml
+index cedb989074..8d68667f07 100644
+--- a/recipes/models/thinkingmachines/Inkling-2-Mini.yaml
++++ b/recipes/models/thinkingmachines/Inkling-2-Mini.yaml
+@@ -5,7 +5,7 @@ meta:
+   provider: "Thinking Machines Lab"
+   description: "Looped multimodal (text and image in, text out) MoE from Thinking Machines Lab with 26B total and 3.5B active parameters and up to 1M context: its 12 middle layers run three passes per token, each with its own KV cache and gated messages from the previous pass. Bundles a DSpark speculator."
+   date_added: 2026-11-20
+-  date_updated: 2026-11-27
++  date_updated: 2026-11-28
+   difficulty: intermediate
+   tasks:
+     - multimodal
+@@ -113,23 +113,58 @@ guide: |
+ 
+   ## Configurations
+ 
+-  Inkling 2 Mini runs on NVIDIA Blackwell (B200, GB200, B300, GB300), Hopper (H100, H200) and
+-  DGX Spark, and is verified on GB200, B300, GB300, H100, H200 and DGX Spark. The configurations
+-  below were verified on GB200 with DSpark and the reasoning parser enabled:
++  Inkling 2 Mini runs on NVIDIA Blackwell (B200, GB200, B300, GB300), Hopper (H100, H200),
++  Ampere (A100 80 GB), and DGX Spark, and is verified on GB200, B300, GB300, H100, H200,
++  A100 80 GB, and DGX Spark. The configurations below were verified on GB200 with DSpark and the
++  reasoning parser enabled:
+ 
+   - **One GPU, TP1:** the full 1,048,576-token context (a GB200 holds about 1.8 concurrent
+     1M-token requests). This is the most efficient way to serve the model; TP4 gives lower
+-    output throughput per GPU. On H100 and DGX Spark, the recipe caps the context at 262,144
+-    tokens to fit in memory.
++    output throughput per GPU. On H100, A100, and DGX Spark, the recipe caps the context at
++    262,144 tokens to fit in memory.
+ 
+-  On one GPU, the KV cache bounds the number of concurrent long sessions: with 32K, 64K and
++  On one GB200, the KV cache bounds the number of concurrent long sessions: with 32K, 64K and
+   128K-token sessions, about 45, 32 and 20 sessions run at 100 tokens/s per user.
+ 
+-  Ampere and Ada GPUs (SM80, SM86, SM89) are supported, with a BF16 KV cache and BF16 expert
+-  activations.
++  Ampere and Ada GPUs (SM80, SM86, SM89) are supported with BF16 expert activations and a BF16
++  KV cache; exact SM80 (A100) also supports an opt-in FP8 (E4M3) KV cache via
++  `--kv-cache-dtype fp8` (keeping the DSpark draft KV cache in BF16).
+ 
+   Tool calling uses the `inkling` tool-call parser (opt-in above).
+ 
++  ### NVIDIA A100 80 GB (SM80, TP1)
++
++  Verified on a single NVIDIA A100 80 GB PCIe (CUDA 13.0, `vllm/vllm-openai:nightly`) with
++  DSpark speculative decoding, reasoning, and tool calling enabled. Leave
++  `--gpu-memory-utilization` unset so vLLM's default extensible KV cache sizes itself from
++  measured free memory after CUDA graph capture (assuming dedicated GPU use), and pass
++  `--kv-cache-dtype fp8` for higher KV capacity:
++
++  ```bash
++  vllm serve thinkingmachines/Inkling-2-Mini \
++    --kv-cache-dtype fp8 \
++    --max-model-len 262144 \
++    --max-num-seqs 32 \
++    --reasoning-parser inkling \
++    --enable-auto-tool-choice \
++    --tool-call-parser inkling \
++    --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
++  ```
++
++  With `--gpu-memory-utilization` unset, `--max-num-seqs 32`, and default
++  `--max-num-batched-tokens` (`2048`, avoiding extra conv-state admission padding):
++
++  - **FP8 KV (`--kv-cache-dtype fp8`, DSpark draft KV remains BF16):** startup commits ~54.5 GiB
++    and reports ~1,691K KV-cache tokens (**6.45x** estimated max concurrency at 262K context;
++    ~1,192K with DSpark or ~1,372K without DSpark at `131072` / `max_num_seqs=64`), a
++    **+44%–58%** capacity increase over BF16 at a small serving throughput tradeoff (~0.4%–2.4%
++    lower output tok/s on 4K-token batches).
++  - **BF16 KV (default, omit `--kv-cache-dtype fp8`):** startup commits ~54.7 GiB and reports
++    ~1,069K KV-cache tokens (**4.08x** at 262K; ~799K with DSpark or ~950K without DSpark at
++    `131072` / `max_num_seqs=64`). On short explanatory prompts (256-token outputs) under the
++    262K command, measured BF16 throughput is ~140 output tok/s at `c=1` (~7.3 ms median TPOT)
++    and ~381 output tok/s at `c=4` (~9.6 ms median TPOT).
++
+   ## Client Usage
+ 
+   ```python
+diff --git a/tests/models/inkling2/test_attention.py b/tests/models/inkling2/test_attention.py
+index 8660aed74c..a2e8607c24 100644
+--- a/tests/models/inkling2/test_attention.py
++++ b/tests/models/inkling2/test_attention.py
+@@ -15,9 +15,17 @@ from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
+ from vllm.platforms import current_platform
+ 
+ _cap = current_platform.get_device_capability() if current_platform.is_cuda() else None
++requires_sm80 = pytest.mark.skipif(
++    _cap is None or _cap.major < 8,
++    reason="Portable Inkling2 attention requires Ampere or newer",
++)
++requires_native_e4m3 = pytest.mark.skipif(
++    _cap is None or _cap.to_int() < 89,
++    reason="Native E4M3 PTX (cvt.rn.f16x2.e4m3x2) requires SM89 or newer",
++)
+ requires_sm90 = pytest.mark.skipif(
+     _cap is None or _cap.major not in (9, 10, 11, 12),
+-    reason="Inkling2 attention requires Hopper or Blackwell",
++    reason="Requires Hopper or Blackwell",
+ )
+ 
+ HEAD_DIM = 128
+@@ -93,7 +101,7 @@ def _ref_attention(
+     return out, lse
+ 
+ 
+-@requires_sm90
++@requires_native_e4m3
+ def test_e4m3_kv_load_preserves_all_byte_values_and_masks():
+     from vllm.models.inkling2.nvidia.ops.attention_sm90 import _load_fp8_kv
+     from vllm.triton_utils import tl, triton
+@@ -115,7 +123,7 @@ def test_e4m3_kv_load_preserves_all_byte_values_and_masks():
+     assert torch.equal(output[~nan].view(torch.int16), expected[~nan].view(torch.int16))
+ 
+ 
+-@requires_sm90
++@requires_sm80
+ @pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float8_e4m3fn])
+ @pytest.mark.parametrize("query_len,splits", [(37, 1), (1, 1), (1, 3), (8, 1), (8, 3)])
+ @pytest.mark.parametrize("window", [0, 1024])
+@@ -130,6 +138,12 @@ def test_portable_attention_dequantizes_kv_before_mma(
+         rel_attention,
+     )
+ 
++    if (
++        cache_dtype == torch.float8_e4m3fn
++        and _cap != (8, 0)
++        and (_cap is None or _cap.to_int() < 89)
++    ):
++        pytest.skip("E4M3 KV requires exact SM80 (software) or SM89+ (native)")
+     torch.manual_seed(42)
+     heads, kv_heads, page, dim = 24, 8, 16, 128
+     q = torch.randn(query_len, heads, dim, device="cuda").bfloat16()
+@@ -524,3 +538,402 @@ def test_gate_sink(num_tokens):
+     expected = output.view(num_tokens, -1) * torch.sigmoid(gate.float()) * scale
+     assert actual.dtype == torch.bfloat16
+     torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
++
++
++@requires_sm80
++@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("shift", [0, 1])
++def test_sm80_e4m3_kv_load_preserves_all_byte_values_and_masks(out_dtype, shift):
++    """SM80 packed PTX E4M3 loader preserves all 256 bytes in both uint16 lanes."""
++    from vllm.models.inkling2.nvidia.ops.attention_sm90 import _load_fp8_kv_sm80
++    from vllm.triton_utils import tl, triton
++
++    triton_dtype = tl.bfloat16 if out_dtype == torch.bfloat16 else tl.float16
++
++    @triton.jit
++    def load_values(source, output, OUT_DTYPE: tl.constexpr):
++        rows = tl.arange(0, 2)
++        values = _load_fp8_kv_sm80(source, rows * 512, rows == 0, OUT_DTYPE, 256)
++        indices = rows[:, None] * 256 + tl.arange(0, 256)[None, :]
++        tl.store(output + indices, values)
++
++    # shift=0 puts 0x7F/0xFF in high lanes and +-0 in low lanes; shift=1 swaps lanes.
++    source = torch.roll(torch.arange(256, device="cuda", dtype=torch.uint8), shift)
++    output = torch.empty(512, device="cuda", dtype=out_dtype)
++    load_values[(1,)](source, output, OUT_DTYPE=triton_dtype)
++    expected = source.view(torch.float8_e4m3fn).to(out_dtype)
++    nan = expected.isnan()
++    assert torch.equal(output[:256].isnan(), nan)
++    idx_pos_nan = (source == 0x7F).nonzero().item()
++    idx_neg_nan = (source == 0xFF).nonzero().item()
++    assert output[idx_pos_nan].isnan().item() and output[idx_neg_nan].isnan().item()
++    # FP16 output preserves NaN sign bits directly (0x7F80 vs 0xFF80).
++    if out_dtype == torch.float16:
++        assert int(output[idx_pos_nan].view(torch.uint16).item()) == 0x7F80
++        assert int(output[idx_neg_nan].view(torch.uint16).item()) == 0xFF80
++    scaled = (output[:256].float() * 256.0).to(out_dtype)
++    assert torch.equal(scaled[~nan].view(torch.int16), expected[~nan].view(torch.int16))
++    idx_pos_zero = (source == 0x00).nonzero().item()
++    idx_neg_zero = (source == 0x80).nonzero().item()
++    assert int(output[idx_pos_zero].view(torch.int16).item()) == 0
++    assert int(output[idx_neg_zero].view(torch.int16).item()) == -32768
++    assert (output[256:] == 0).all()
++
++
++@requires_sm80
++@pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("draft", [False, True])
++@torch.inference_mode()
++def test_sm80_fp8_kv_gated_and_draft_match_bf16_dequant(monkeypatch, q_dtype, draft):
++    """SM80 software FP8 KV matches dequantized KV in MODE_GATED and draft mode."""
++    from vllm.models.inkling2.nvidia.ops import attention_sm90 as sm90_mod
++
++    # Force SM80 SW_FP8 dispatch even on Hopper/Blackwell CI runners.
++    monkeypatch.setattr(
++        sm90_mod.current_platform,
++        "is_device_capability",
++        lambda cap, device_id=0: cap == 80,
++    )
++    torch.manual_seed(7)
++    num_heads, num_kv_heads, head_dim, page, extent = 6, 2, 128, 64, 1024
++    ql, sl = 8, 256
++    nb = sl // page
++    q = torch.randn(ql, num_heads, head_dim, device="cuda", dtype=q_dtype) * 0.2
++    kc_fp8 = (
++        torch.randn(nb, page, num_kv_heads, head_dim, device="cuda", dtype=q_dtype)
++        * 0.3
++    ).to(torch.float8_e4m3fn)
++    vc_fp8 = (
++        torch.randn(nb, page, num_kv_heads, head_dim, device="cuda", dtype=q_dtype)
++        * 0.3
++    ).to(torch.float8_e4m3fn)
++    rel = (
++        None
++        if draft
++        else torch.randn(
++            ql + 128, num_heads, extent + 256, device="cuda", dtype=q_dtype
++        )
++        * 0.1
++    )
++    gate = (
++        None
++        if draft
++        else torch.randn(ql, num_heads * head_dim, device="cuda", dtype=q_dtype)
++    )
++    sinks = None if draft else torch.randn(ql, num_heads, device="cuda", dtype=q_dtype)
++    bt = torch.arange(nb, device="cuda", dtype=torch.int32).unsqueeze(0)
++    cu = torch.tensor([0, ql], device="cuda", dtype=torch.int32)
++    sl_t = torch.tensor([sl], device="cuda", dtype=torch.int32)
++    out_fp8 = torch.empty(ql, num_heads * head_dim, device="cuda", dtype=q_dtype)
++    out_ref = torch.empty_like(out_fp8)
++    for kc, vc, out in [
++        (kc_fp8, vc_fp8, out_fp8),
++        (kc_fp8.to(q_dtype), vc_fp8.to(q_dtype), out_ref),
++    ]:
++        sm90_mod.rel_attention(
++            q,
++            kc,
++            vc,
++            out,
++            None,
++            rel,
++            gate,
++            sinks,
++            block_table=bt,
++            cache_seqlens=sl_t,
++            cu_seqlens_q=cu,
++            max_query_len=ql,
++            softmax_scale=head_dim**-0.5,
++            window=0,
++            num_splits=1,
++            mode=sm90_mod.MODE_GATED,
++        )
++    torch.testing.assert_close(out_fp8, out_ref, atol=0, rtol=0)
++
++
++@requires_sm80
++@torch.inference_mode()
++def test_sm80_fp8_kv_cudagraph_replay_and_large_group(monkeypatch):
++    """SM80 software FP8 KV replays accurately under CUDA graphs and G=128."""
++    from vllm.models.inkling2.nvidia.ops import attention_sm90 as sm90_mod
++
++    monkeypatch.setattr(
++        sm90_mod.current_platform,
++        "is_device_capability",
++        lambda cap, device_id=0: cap == 80,
++    )
++    torch.manual_seed(13)
++    # 1) CUDA graph capture + mutated input replay (bit-exact vs eager BF16).
++    num_heads, num_kv_heads, head_dim, page, extent = 6, 2, 128, 64, 1024
++    ql, nb = 1, 8
++    q = torch.randn(ql, num_heads, head_dim, device="cuda", dtype=torch.bfloat16) * 0.2
++    kc_fp8 = (
++        torch.randn(
++            nb, page, num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.3
++    ).to(torch.float8_e4m3fn)
++    vc_fp8 = (
++        torch.randn(
++            nb, page, num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.3
++    ).to(torch.float8_e4m3fn)
++    rel = (
++        torch.randn(
++            ql + 128, num_heads, extent + 256, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.1
++    )
++    gate = torch.randn(ql, num_heads * head_dim, device="cuda", dtype=torch.bfloat16)
++    sinks = torch.randn(ql, num_heads, device="cuda", dtype=torch.bfloat16)
++    bt = torch.arange(nb, device="cuda", dtype=torch.int32).unsqueeze(0)
++    cu = torch.tensor([0, ql], device="cuda", dtype=torch.int32)
++    sl_t = torch.tensor([200], device="cuda", dtype=torch.int32)
++    out_graph = torch.empty(
++        ql, num_heads * head_dim, device="cuda", dtype=torch.bfloat16
++    )
++
++    def launch():
++        sm90_mod.rel_attention(
++            q,
++            kc_fp8,
++            vc_fp8,
++            out_graph,
++            None,
++            rel,
++            gate,
++            sinks,
++            block_table=bt,
++            cache_seqlens=sl_t,
++            cu_seqlens_q=cu,
++            max_query_len=ql,
++            softmax_scale=head_dim**-0.5,
++            window=0,
++            num_splits=1,
++            mode=sm90_mod.MODE_GATED,
++        )
++
++    launch()
++    torch.cuda.synchronize()
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g):
++        launch()
++    # Mutate Q, FP8 KV, and cache_seqlens in place, then replay.
++    q.copy_(torch.randn_like(q) * 0.2)
++    kc_fp8.view(torch.uint8).copy_(
++        (
++            torch.randn(
++                nb, page, num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
++            )
++            * 0.3
++        )
++        .to(torch.float8_e4m3fn)
++        .view(torch.uint8)
++    )
++    vc_fp8.view(torch.uint8).copy_(
++        (
++            torch.randn(
++                nb, page, num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
++            )
++            * 0.3
++        )
++        .to(torch.float8_e4m3fn)
++        .view(torch.uint8)
++    )
++    sl_t.fill_(450)
++    bt.copy_(
++        torch.arange(nb - 1, -1, -1, device="cuda", dtype=torch.int32).unsqueeze(0)
++    )
++    g.replay()
++    out_ref = torch.empty_like(out_graph)
++    sm90_mod.rel_attention(
++        q,
++        kc_fp8.bfloat16(),
++        vc_fp8.bfloat16(),
++        out_ref,
++        None,
++        rel,
++        gate,
++        sinks,
++        block_table=bt,
++        cache_seqlens=sl_t,
++        cu_seqlens_q=cu,
++        max_query_len=ql,
++        softmax_scale=head_dim**-0.5,
++        window=0,
++        num_splits=1,
++        mode=sm90_mod.MODE_GATED,
++    )
++    torch.testing.assert_close(out_graph, out_ref, atol=0, rtol=0)
++
++    # 2) Large GQA group (G=128) does not cap BLOCK_M below G (no ZeroDivisionError).
++    q128 = torch.randn(2, 128, 128, device="cuda", dtype=torch.bfloat16) * 0.1
++    kc128 = (
++        torch.randn(2, page, 1, 128, device="cuda", dtype=torch.bfloat16) * 0.2
++    ).to(torch.float8_e4m3fn)
++    vc128 = (
++        torch.randn(2, page, 1, 128, device="cuda", dtype=torch.bfloat16) * 0.2
++    ).to(torch.float8_e4m3fn)
++    out128 = torch.empty(2, 128, 128, device="cuda", dtype=torch.float32)
++    lse128 = torch.empty(128, 2, device="cuda", dtype=torch.float32)
++    sm90_mod.rel_attention(
++        q128,
++        kc128,
++        vc128,
++        out128,
++        lse128,
++        None,
++        block_table=torch.tensor([[0, 1]], device="cuda", dtype=torch.int32),
++        cache_seqlens=torch.tensor([64], device="cuda", dtype=torch.int32),
++        cu_seqlens_q=torch.tensor([0, 2], device="cuda", dtype=torch.int32),
++        max_query_len=2,
++        softmax_scale=128**-0.5,
++        window=0,
++        num_splits=1,
++        mode=sm90_mod.MODE_OUT_LSE,
++    )
++    out128_ref = torch.empty_like(out128)
++    lse128_ref = torch.empty_like(lse128)
++    sm90_mod.rel_attention(
++        q128,
++        kc128.bfloat16(),
++        vc128.bfloat16(),
++        out128_ref,
++        lse128_ref,
++        None,
++        block_table=torch.tensor([[0, 1]], device="cuda", dtype=torch.int32),
++        cache_seqlens=torch.tensor([64], device="cuda", dtype=torch.int32),
++        cu_seqlens_q=torch.tensor([0, 2], device="cuda", dtype=torch.int32),
++        max_query_len=2,
++        softmax_scale=head_dim**-0.5,
++        window=0,
++        num_splits=1,
++        mode=sm90_mod.MODE_OUT_LSE,
++    )
++    torch.testing.assert_close(out128, out128_ref, atol=0, rtol=0)
++    torch.testing.assert_close(lse128, lse128_ref, atol=0, rtol=0)
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
++def test_inkling2_fp8_kv_allowlist_and_dspark_draft_guard(tmp_path, monkeypatch):
++    """Production allowlist enables FP8 only on SM80/SM12x and keeps draft KV BF16."""
++    import json
++
++    from vllm.config import (
++        CacheConfig,
++        ModelConfig,
++        ParallelConfig,
++        SpeculativeConfig,
++        VllmConfig,
++    )
++    from vllm.models.inkling2.nvidia.attention import supported_kv_cache_dtypes
++    from vllm.models.inkling2.speculator_config import (
++        Inkling2DSparkSpeculatorConfig,
++    )
++    from vllm.platforms.interface import DeviceCapability
++
++    assert supported_kv_cache_dtypes(DeviceCapability(8, 0)) == (
++        "auto",
++        "bfloat16",
++        "fp8",
++        "fp8_e4m3",
++    )
++    assert supported_kv_cache_dtypes(DeviceCapability(12, 0)) == (
++        "auto",
++        "bfloat16",
++        "float16",
++        "fp8",
++        "fp8_e4m3",
++    )
++    for cap in (
++        DeviceCapability(8, 6),
++        DeviceCapability(8, 7),
++        DeviceCapability(8, 9),
++        DeviceCapability(9, 0),
++        DeviceCapability(10, 0),
++        None,
++    ):
++        monkeypatch.setattr(
++            "vllm.models.inkling2.nvidia.attention.current_platform.get_device_capability",
++            lambda c=cap: c,
++        )
++        assert supported_kv_cache_dtypes() == ("auto", "bfloat16")
++
++    # Exercise real target/draft SpeculativeConfig construction on SM80:
++    # default draft kv_cache_dtype becomes "auto" (BF16), explicit "fp8" raises.
++    monkeypatch.setattr(
++        "vllm.models.inkling2.speculator_config.current_platform.is_device_capability_family",
++        lambda fam: False,
++    )
++    monkeypatch.setattr(
++        "vllm.models.inkling2.speculator_config.current_platform.is_device_capability",
++        lambda cap, device_id=0: cap == 80,
++    )
++    tiny_cfg = {
++        "architectures": ["Inkling2ForConditionalGeneration"],
++        "model_type": "inkling2",
++        "eos_token_id": 1,
++        "text_config": {
++            "torch_dtype": "bfloat16",
++            "hidden_size": 512,
++            "num_hidden_layers": 2,
++            "local_layer_ids": [0],
++            "sliding_window_size": 128,
++            "vocab_size": 1024,
++            "unpadded_vocab_size": 1000,
++            "num_attention_heads": 8,
++            "num_key_value_heads": 2,
++            "head_dim": 128,
++            "n_routed_experts": 16,
++            "num_experts_per_tok": 8,
++            "intermediate_size": 256,
++            "mlp_gate_softcap": 4.0,
++            "mlp_up_softcap": 25.0,
++        },
++        "mtp_config": {
++            "hidden_size": 512,
++            "num_hidden_layers": 2,
++            "num_attention_heads": 8,
++            "num_key_value_heads": 2,
++            "head_dim": 128,
++            "intermediate_size": 512,
++            "rms_norm_eps": 1e-6,
++            "rope_theta": 1e6,
++            "max_position_embeddings": 4096,
++            "local_layer_ids": [0],
++            "sliding_window_size": 128,
++            "block_size": 8,
++            "markov_rank": 32,
++            "markov_head_type": "rnn_hidden",
++            "target_layer_ids": [1, 2],
++        },
++    }
++    (tmp_path / "config.json").write_text(json.dumps(tiny_cfg))
++    target_mc = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
++    spec_none = SpeculativeConfig(
++        method="dspark",
++        model=str(tmp_path),
++        target_model_config=target_mc,
++        target_parallel_config=ParallelConfig(),
++        num_speculative_tokens=7,
++    )
++    assert isinstance(spec_none.speculator_config, Inkling2DSparkSpeculatorConfig)
++    assert spec_none.kv_cache_dtype == "auto"
++    vllm_cfg = VllmConfig(
++        model_config=target_mc,
++        cache_config=CacheConfig(cache_dtype="fp8"),
++        speculative_config=spec_none,
++    )
++    draft_cfg = spec_none.apply_draft_overrides(vllm_cfg)
++    assert draft_cfg.cache_config.cache_dtype == "auto"
++
++    with pytest.raises(ValueError, match="SM80/SM12"):
++        SpeculativeConfig(
++            method="dspark",
++            model=str(tmp_path),
++            target_model_config=target_mc,
++            target_parallel_config=ParallelConfig(),
++            num_speculative_tokens=7,
++            kv_cache_dtype="fp8",
++        )
+diff --git a/tests/models/inkling2/test_core_ops.py b/tests/models/inkling2/test_core_ops.py
+index 44f95e0f8a..58524c3cc6 100644
+--- a/tests/models/inkling2/test_core_ops.py
++++ b/tests/models/inkling2/test_core_ops.py
+@@ -664,3 +664,177 @@ def test_sm12x_linear_large_batch_fallback():
+     weight = torch.randn(129, 256, device=DEVICE).bfloat16()
+     expected = torch.nn.functional.linear(x, weight)
+     torch.testing.assert_close(linear(x, weight), expected, atol=0, rtol=0)
++
++
++def test_fp32_to_e4m3_sw_matches_pytorch_bit_for_bit():
++    """Software E4M3FN encoder matches PyTorch RNE + saturation on edge cases."""
++    from vllm.models.inkling2.nvidia.ops.sconv import _fp32_to_e4m3_sw
++    from vllm.triton_utils import tl, triton
++
++    @triton.jit
++    def encode_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
++        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++        mask = offs < n
++        x = tl.load(src_ptr + offs, mask=mask, other=0.0)
++        tl.store(dst_ptr + offs, _fp32_to_e4m3_sw(x), mask=mask)
++
++    all_e4m3 = (
++        torch.arange(256, device="cuda", dtype=torch.uint8)
++        .view(torch.float8_e4m3fn)
++        .float()
++    )
++    finite = all_e4m3[~all_e4m3.isnan()]
++    midpoints = (finite[:-1] + finite[1:]) * 0.5
++    edges = torch.tensor(
++        [
++            0.0,
++            -0.0,
++            1e-12,
++            -1e-12,
++            2.0**-10,
++            2.0**-9,
++            1.5 * 2.0**-9,
++            448.0,
++            449.0,
++            -448.0,
++            -1e9,
++            2.0**-149,
++            -(2.0**-149),
++            464.0,
++            480.0,
++            -464.0,
++            float("inf"),
++            float("-inf"),
++            float("nan"),
++            -float("nan"),
++        ],
++        device="cuda",
++        dtype=torch.float32,
++    )
++    torch.manual_seed(0)
++    rnd = torch.randn(65536, device="cuda") * torch.exp(
++        torch.empty(65536, device="cuda").uniform_(-10, 7)
++    )
++    xs = torch.cat(
++        [
++            edges,
++            finite,
++            torch.nextafter(finite, torch.full_like(finite, float("inf"))),
++            torch.nextafter(finite, torch.full_like(finite, float("-inf"))),
++            midpoints,
++            torch.nextafter(midpoints, torch.full_like(midpoints, float("inf"))),
++            torch.nextafter(midpoints, torch.full_like(midpoints, float("-inf"))),
++            rnd,
++        ]
++    ).contiguous()
++    got = torch.empty(xs.numel(), device="cuda", dtype=torch.uint8)
++    encode_kernel[(triton.cdiv(xs.numel(), 1024),)](xs, got, xs.numel(), BLOCK=1024)
++    ref = xs.to(torch.float8_e4m3fn).view(torch.uint8)
++    ref_nan = (ref & 0x7F) == 0x7F
++    got_nan = (got & 0x7F) == 0x7F
++    assert torch.equal(got_nan, ref_nan)
++    assert torch.equal(got[~ref_nan], ref[~ref_nan])
++    # Explicitly verify NaN sign preservation (+nan -> 0x7F, -nan -> 0xFF).
++    nan_in = torch.tensor(
++        [float("nan"), -float("nan")], device="cuda", dtype=torch.float32
++    )
++    nan_out = torch.empty(2, device="cuda", dtype=torch.uint8)
++    encode_kernel[(1,)](nan_in, nan_out, 2, BLOCK=16)
++    assert nan_out.tolist() == [0x7F, 0xFF]
++
++
++def test_attention_prologue_sm80_fp8_matches_pytorch_signed_values(monkeypatch):
++    """SM80 software E4M3 prologue store matches PyTorch cast across signs/ranges."""
++    from vllm.models.inkling2.nvidia.ops import sconv as sconv_mod
++
++    monkeypatch.setattr(
++        sconv_mod.current_platform,
++        "is_device_capability",
++        lambda cap, device_id=0: cap == 80,
++    )
++    torch.manual_seed(42)
++    heads, q_heads, dim, d_rel, extent, width, tokens, block = (
++        2,
++        6,
++        128,
++        32,
++        256,
++        4,
++        5,
++        16,
++    )
++    k = torch.randn(tokens, heads * dim, device=DEVICE, dtype=torch.bfloat16) * 3.0
++    v = torch.randn(tokens, heads * dim, device=DEVICE, dtype=torch.bfloat16) * 3.0
++    q = torch.randn(tokens, q_heads, dim, device=DEVICE, dtype=torch.bfloat16)
++    r = torch.randn(tokens, q_heads, d_rel, device=DEVICE, dtype=torch.bfloat16)
++    q_scale = torch.ones(q_heads, dim, device=DEVICE, dtype=torch.bfloat16)
++    r_scale = torch.ones(q_heads, d_rel, device=DEVICE, dtype=torch.bfloat16)
++    rel_proj = sconv_mod.shift_rel_proj(
++        torch.zeros(d_rel, extent, device=DEVICE, dtype=torch.bfloat16), False
++    )
++    kw = torch.randn(heads * dim, width, device=DEVICE, dtype=torch.bfloat16) * 0.5
++    vw = torch.randn(heads * dim, width, device=DEVICE, dtype=torch.bfloat16) * 0.5
++    cache_bf = torch.zeros(
++        2, heads, block, 2 * dim, device=DEVICE, dtype=torch.bfloat16
++    )
++    cache_fp = cache_bf.clone()
++    pos = torch.arange(tokens, device=DEVICE, dtype=torch.int64)
++    bt = torch.zeros(1, 2, device=DEVICE, dtype=torch.int32)
++    seq_idx = torch.zeros(tokens, device=DEVICE, dtype=torch.int32)
++    slots = torch.arange(tokens, device=DEVICE, dtype=torch.int64)
++    qstart = torch.zeros(tokens, device=DEVICE, dtype=torch.int32)
++    cu = torch.tensor([0, tokens], device=DEVICE, dtype=torch.int32)
++    seqlens = torch.tensor([tokens], device=DEVICE, dtype=torch.int32)
++    q_out = torch.empty_like(q)
++    rel_out = torch.empty(
++        tokens + 128, q_heads, extent + 256, device=DEVICE, dtype=torch.bfloat16
++    )
++
++    kc_f32 = torch.zeros(2, block, heads, dim, device=DEVICE, dtype=torch.float32)
++    vc_f32 = torch.zeros_like(kc_f32)
++    kc_fp = torch.zeros(2, block, heads, dim, device=DEVICE, dtype=torch.uint8).view(
++        torch.float8_e4m3fn
++    )
++    vc_fp = torch.zeros_like(kc_fp)
++    for cache, kc, vc in [(cache_bf, kc_f32, vc_f32), (cache_fp, kc_fp, vc_fp)]:
++        sconv_mod.attention_prologue(
++            q,
++            r,
++            k,
++            v,
++            q_scale,
++            r_scale,
++            None,
++            rel_proj,
++            kw,
++            vw,
++            None,
++            None,
++            cache,
++            pos,
++            bt,
++            seq_idx,
++            slots,
++            qstart,
++            kc,
++            vc,
++            slots,
++            q_out,
++            rel_out,
++            cu,
++            seqlens,
++            clip_threshold=16.0,
++            rel_threshold=16.0,
++            norm_eps=1e-6,
++        )
++    # Single-rounded FP32 -> E4M3 matches PyTorch fp32.to(float8_e4m3fn) bit-for-bit.
++    assert torch.equal(
++        kc_fp[0, :tokens].view(torch.uint8),
++        kc_f32[0, :tokens].to(torch.float8_e4m3fn).view(torch.uint8),
++    )
++    assert torch.equal(
++        vc_fp[0, :tokens].view(torch.uint8),
++        vc_f32[0, :tokens].to(torch.float8_e4m3fn).view(torch.uint8),
++    )
++    assert (kc_fp[0, tokens:].view(torch.uint8) == 0).all()
++    assert (vc_fp[0, tokens:].view(torch.uint8) == 0).all()
+diff --git a/vllm/models/inkling2/nvidia/attention.py b/vllm/models/inkling2/nvidia/attention.py
+index d1fdc61364..cd2d8e2cb9 100644
+--- a/vllm/models/inkling2/nvidia/attention.py
++++ b/vllm/models/inkling2/nvidia/attention.py
+@@ -27,6 +27,7 @@ from vllm.model_executor.utils import set_weight_attrs
+ from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
+ from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
+ from vllm.platforms import current_platform
++from vllm.platforms.interface import DeviceCapability
+ from vllm.utils.torch_utils import (
+     canonicalize_singleton_dim_strides,
+     kv_cache_dtype_str_to_dtype,
+@@ -164,6 +165,20 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
+         )
+ 
+ 
++def supported_kv_cache_dtypes(
++    cap: DeviceCapability | None = None,
++) -> tuple[str, ...]:
++    """Return supported `--kv-cache-dtype` values for Inkling2 attention."""
++    if cap is None:
++        cap = current_platform.get_device_capability()
++    supported: tuple[str, ...] = ("auto", "bfloat16")
++    if cap is not None and cap.major == 12:
++        supported += ("float16", "fp8", "fp8_e4m3")
++    elif cap == (8, 0):
++        supported += ("fp8", "fp8_e4m3")
++    return supported
++
++
+ class Inkling2Attention(nn.Module, AttentionLayerBase):
+     """Inkling2 attention for one decoder layer.
+ 
+@@ -291,9 +306,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+         vllm_config = get_current_vllm_config()
+         self.max_decode_query_len = max_decode_query_len(vllm_config)
+         cache_dtype = vllm_config.cache_config.cache_dtype
+-        supported: tuple[str, ...] = ("auto", "bfloat16")
+-        if current_platform.is_device_capability_family(120):
+-            supported += ("float16", "fp8", "fp8_e4m3")
++        supported = supported_kv_cache_dtypes()
+         if cache_dtype not in supported:
+             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
+         self.fp8_kv = cache_dtype in ("fp8", "fp8_e4m3")
+diff --git a/vllm/models/inkling2/nvidia/ops/attention_sm90.py b/vllm/models/inkling2/nvidia/ops/attention_sm90.py
+index c1bbac6885..db4c2ee396 100644
+--- a/vllm/models/inkling2/nvidia/ops/attention_sm90.py
++++ b/vllm/models/inkling2/nvidia/ops/attention_sm90.py
+@@ -16,6 +16,7 @@ holds for every replay of a CUDA graph.
+ 
+ import torch
+ 
++from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ 
+ # The query tile of tml_fa4 that shears the relative logits.
+@@ -56,6 +57,77 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
+     return tl.interleave(lo, hi).to(dtype)
+ 
+ 
++@triton.jit
++def _load_fp8_kv_sm80(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
++    """Packed SM80 PTX decode: E4M3FN pair -> FP16(val * 2^-8) -> dtype.
++
++    Shifting each byte into FP16 sign/exp/mantissa bits via prmt.b32 preserves
++    every finite E4M3FN value (normals, subnormals, and +-0) at exact scale
++    2^-8. Adding 0x00800080 to the shifted 16-bit magnitudes sets bit 14/30
++    only for E4M3FN NaN (0x7F/0xFF -> 0x3F80 -> 0x4000); ORing that bit
++    produces IEEE-754 FP16 quiet NaN (0x7F80/0xFF80) via 3 integer SIMD ops
++    with zero predicates. Caller absorbs 256.0 once in qk_scale (K) and output
++    (V).
++    """
++    half = tl.arange(0, D // 2)
++    pair = tl.load(
++        ptr.to(tl.pointer_type(tl.uint16))
++        + tl.multiple_of(offsets // 2, D // 2)[:, None]
++        + half[None, :],
++        mask=mask[:, None],
++        other=0,
++    )
++    if dtype == tl.bfloat16:
++        lo, hi = tl.inline_asm_elementwise(
++            """{
++                .reg .b32 t, s, m, n, f16x2, bf16x2;
++                .reg .b16 h0, h1;
++                .reg .f32 f0, f1;
++                cvt.u32.u16 t, $2;
++                prmt.b32 t, t, 0, 0x1404;
++                and.b32 s, t, 0x80008000;
++                and.b32 m, t, 0x7F007F00;
++                shr.u32 m, m, 1;
++                add.u32 n, m, 0x00800080;
++                and.b32 n, n, 0x40004000;
++                or.b32 f16x2, s, m;
++                or.b32 f16x2, f16x2, n;
++                mov.b32 {h0, h1}, f16x2;
++                cvt.f32.f16 f0, h0;
++                cvt.f32.f16 f1, h1;
++                cvt.rn.bf16x2.f32 bf16x2, f1, f0;
++                mov.b32 {$0, $1}, bf16x2;
++            }""",
++            "=h,=h,h",
++            [pair],
++            dtype=(tl.bfloat16, tl.bfloat16),
++            is_pure=True,
++            pack=1,
++        )
++        return tl.interleave(lo, hi)
++    lo, hi = tl.inline_asm_elementwise(
++        """{
++            .reg .b32 t, s, m, n, f16x2;
++            cvt.u32.u16 t, $2;
++            prmt.b32 t, t, 0, 0x1404;
++            and.b32 s, t, 0x80008000;
++            and.b32 m, t, 0x7F007F00;
++            shr.u32 m, m, 1;
++            add.u32 n, m, 0x00800080;
++            and.b32 n, n, 0x40004000;
++            or.b32 f16x2, s, m;
++            or.b32 f16x2, f16x2, n;
++            mov.b32 {$0, $1}, f16x2;
++        }""",
++        "=h,=h,h",
++        [pair],
++        dtype=(tl.float16, tl.float16),
++        is_pure=True,
++        pack=1,
++    )
++    return tl.interleave(lo, hi).to(dtype)
++
++
+ @triton.jit(do_not_specialize_on_alignment=["SeqLens", "num_tokens", "stride_lse_h"])
+ def _rel_attention_kernel(
+     Q,
+@@ -95,6 +167,7 @@ def _rel_attention_kernel(
+     MODE: tl.constexpr,
+     BLOCK_M: tl.constexpr,
+     BLOCK_N: tl.constexpr,
++    SW_FP8: tl.constexpr = False,
+ ):
+     TOKENS: tl.constexpr = BLOCK_M // G
+     E_PAD: tl.constexpr = E + 256
+@@ -144,7 +217,7 @@ def _rel_attention_kernel(
+         rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
+         rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
+ 
+-    qk_scale = softmax_scale * LOG2E
++    qk_scale = softmax_scale * (256.0 * LOG2E if SW_FP8 else LOG2E)
+     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+     l_i = tl.zeros([BLOCK_M], tl.float32)
+     acc = tl.zeros([BLOCK_M, D], tl.float32)
+@@ -158,7 +231,9 @@ def _rel_attention_kernel(
+         kv_ptrs = (
+             page.to(tl.int64) * stride_kv_blk + (keys % PAGE) * stride_kv_slot + kv_off
+         )
+-        if K.dtype.element_ty.primitive_bitwidth == 8:
++        if SW_FP8:
++            k = _load_fp8_kv_sm80(K, kv_ptrs, key_valid, q.dtype, D).T
++        elif K.dtype.element_ty.primitive_bitwidth == 8:
+             k = _load_fp8_kv(K, kv_ptrs, key_valid, q.dtype, D).T
+         else:
+             k = tl.load(
+@@ -181,7 +256,9 @@ def _rel_attention_kernel(
+         alpha = tl.exp2(m_i - m_safe)
+         p = tl.exp2(s - m_safe[:, None])
+         l_i = l_i * alpha + tl.sum(p, 1)
+-        if V.dtype.element_ty.primitive_bitwidth == 8:
++        if SW_FP8:
++            v = _load_fp8_kv_sm80(V, kv_ptrs, key_valid, q.dtype, D)
++        elif V.dtype.element_ty.primitive_bitwidth == 8:
+             v = _load_fp8_kv(V, kv_ptrs, key_valid, q.dtype, D)
+         else:
+             v = tl.load(
+@@ -194,6 +271,8 @@ def _rel_attention_kernel(
+ 
+     empty = l_i == 0.0
+     o = acc / tl.where(empty, 1.0, l_i)[:, None]
++    if SW_FP8:
++        o = o * 256.0
+     lse2 = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
+     if MODE == 0:
+         tl.store(
+@@ -266,6 +345,17 @@ def rel_attention(
+     drafting; a single split); `MODE_PARTIAL` the fp32 `out`
+     `(S, T, H, D)` and log2 `lse` `(S, T, H)` partials.
+     """
++    assert key_cache.dtype == value_cache.dtype
++    assert key_cache.dtype != torch.uint8, "pass float8_e4m3fn, not raw uint8"
++    sw_fp8 = (
++        key_cache.dtype == torch.float8_e4m3fn
++        and current_platform.is_device_capability(
++            80, device_id=key_cache.device.index or 0
++        )
++    )
++    if sw_fp8:
++        key_cache = key_cache.view(torch.uint8)
++        value_cache = value_cache.view(torch.uint8)
+     num_tokens, num_heads, head_dim = q.shape
+     page, num_kv_heads = key_cache.shape[1:3]
+     group = num_heads // num_kv_heads
+@@ -288,6 +378,11 @@ def rel_attention(
+     if lse is None:
+         lse = out
+     block_m = _block_m(max_query_len, group)
++    if sw_fp8 and block_m > 64 and group <= 64:
++        # Cap BM at 64 for SM80 software E4M3 decode to avoid register spills
++        # in the 8-warp BM=128 tile.
++        block_m = 64
++    assert block_m >= group, f"group {group} exceeds max BLOCK_M {block_m}"
+     tokens_per_tile = block_m // group
+     num_reqs = cache_seqlens.shape[0]
+     grid = (
+@@ -338,6 +433,7 @@ def rel_attention(
+         MODE=mode,
+         BLOCK_M=block_m,
+         BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
++        SW_FP8=sw_fp8,
+         num_warps=8 if block_m >= 128 else 4,
+-        num_stages=2,
++        num_stages=1 if (sw_fp8 and block_m >= 64) else 2,
+     )
+diff --git a/vllm/models/inkling2/nvidia/ops/sconv.py b/vllm/models/inkling2/nvidia/ops/sconv.py
+index 06a188264e..00c09884c1 100644
+--- a/vllm/models/inkling2/nvidia/ops/sconv.py
++++ b/vllm/models/inkling2/nvidia/ops/sconv.py
+@@ -561,6 +561,7 @@ def _attn_prologue_kernel(
+     QR_TOKENS: tl.constexpr,
+     FUSE_QR: tl.constexpr,
+     launch_pdl: tl.constexpr,
++    STORE_FP8_SW: tl.constexpr = False,
+ ):
+     if launch_pdl:
+         tl.extra.cuda.gdc_wait()
+@@ -644,6 +645,7 @@ def _attn_prologue_kernel(
+             D,
+             DYNAMIC,
+             BT,
++            STORE_FP8_SW,
+         )
+ 
+ 
+@@ -715,6 +717,34 @@ def _qr_rel_kernel(
+         tl.extra.cuda.gdc_wait()
+ 
+ 
++@triton.jit
++def _fp32_to_e4m3_sw(x):
++    """Software FP32 -> E4M3FN (RNE, saturating at +-448, NaN -> 0x7F/0xFF).
++
++    Used on SM80 where Triton has no native fp8e4nv conversion instructions.
++    """
++    bits = x.to(tl.uint32, bitcast=True)
++    sign = (bits >> 24) & 0x80
++    abs_bits = bits & 0x7FFFFFFF
++    is_nan = abs_bits > 0x7F800000
++    clamped = tl.minimum(abs_bits, 0x43E00000)
++    is_sub = clamped < 0x3C800000
++    # Normals (abs >= 2^-6): rebias exp 127 -> 7 and RNE-round mantissa to 3 bits.
++    norm_rnd = clamped - (120 << 23) + 0x7FFFF + ((clamped >> 20) & 1)
++    norm_byte = (norm_rnd >> 20) & 0x7F
++    # Subnormals (abs < 2^-6): integer shift of 24-bit significand with RNE (FTZ-safe).
++    exp = clamped >> 23
++    sig24 = (clamped & 0x7FFFFF) | 0x800000
++    shift = tl.minimum(141 - exp, 25)
++    half = 1 << (shift - 1)
++    rem = sig24 & ((1 << shift) - 1)
++    q = sig24 >> shift
++    round_up = (rem > half) | ((rem == half) & ((q & 1) != 0))
++    sub_byte = tl.where(exp < 116, 0, q + round_up.to(tl.uint32))
++    mag = tl.where(is_nan, 0x7F, tl.where(is_sub, sub_byte, norm_byte))
++    return (sign | mag).to(tl.uint8)
++
++
+ @triton.jit
+ def _kv_conv_tile(
+     k_ptr,
+@@ -757,6 +787,7 @@ def _kv_conv_tile(
+     D: tl.constexpr,
+     DYNAMIC: tl.constexpr,
+     BT: tl.constexpr,
++    STORE_FP8_SW: tl.constexpr = False,
+ ):
+     toff = tl.program_id(0) * BT + tl.arange(0, BT)
+     head = tl.program_id(1)
+@@ -822,7 +853,10 @@ def _kv_conv_tile(
+         + head * stride_kv_h
+         + d_idx[None, :]
+     )
+-    tl.store(dst, y.to(cache.dtype.element_ty), mask=(kv_slot >= 0)[:, None])
++    if STORE_FP8_SW:
++        tl.store(dst, _fp32_to_e4m3_sw(y), mask=(kv_slot >= 0)[:, None])
++    else:
++        tl.store(dst, y.to(cache.dtype.element_ty), mask=(kv_slot >= 0)[:, None])
+ 
+ 
+ # From this many tokens, q/r run in their own launch (8 tokens per program)
+@@ -890,6 +924,17 @@ def attention_prologue(
+     `(H * D, W)` taps, or with `(T, H * W)` per-token deltas
+     `k/v_dynamic` the `(W, H * D)` static part.
+     """
++    assert key_cache.dtype == value_cache.dtype
++    assert key_cache.dtype != torch.uint8, "pass float8_e4m3fn, not raw uint8"
++    store_fp8_sw = (
++        key_cache.dtype == torch.float8_e4m3fn
++        and current_platform.is_device_capability(
++            80, device_id=key_cache.device.index or 0
++        )
++    )
++    if store_fp8_sw:
++        key_cache = key_cache.view(torch.uint8)
++        value_cache = value_cache.view(torch.uint8)
+     num_tokens = kv_slot_mapping.shape[0]
+     num_heads, head_dim = key_cache.shape[2:]
+     num_q_heads, d_rel = r.shape[1:]
+@@ -993,6 +1038,7 @@ def attention_prologue(
+         num_warps=4,
+         enable_fp_fusion=False,
+         launch_pdl=current_platform.is_arch_support_pdl(),
++        STORE_FP8_SW=store_fp8_sw,
+     )
+     if qr_tokens:
+         _qr_rel_kernel[(triton.cdiv(num_tokens, qr_tokens), qr_blocks)](
+diff --git a/vllm/models/inkling2/speculator_config.py b/vllm/models/inkling2/speculator_config.py
+index 0d367f8309..ff035131bd 100644
+--- a/vllm/models/inkling2/speculator_config.py
++++ b/vllm/models/inkling2/speculator_config.py
+@@ -13,12 +13,23 @@ class Inkling2DSparkSpeculatorConfig(DSparkSpeculatorConfig):
+     speculator_class = "vllm.models.inkling2.speculator.Inkling2DSparkSpeculator"
+ 
+     @classmethod
+-    def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
+-        super().adapt_draft_model_config(spec)
+-        if current_platform.is_device_capability_family(120):
++    def _enforce_bf16_draft_kv(cls, spec: "SpeculativeConfig") -> None:
++        if current_platform.is_device_capability_family(
++            120
++        ) or current_platform.is_device_capability(80):
+             # The target's clipped, unit-scale FP8 cache does not describe the
+             # draft's unnormalized values. Keep the draft cache in BF16.
+             if spec.kv_cache_dtype is None:
+                 spec.kv_cache_dtype = "auto"
+             elif spec.kv_cache_dtype not in ("auto", "bfloat16"):
+-                raise ValueError("Inkling2 DSpark on SM12 requires BF16 draft KV")
++                raise ValueError("Inkling2 DSpark on SM80/SM12 requires BF16 draft KV")
++
++    @classmethod
++    def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
++        super().adapt_draft_model_config(spec)
++        cls._enforce_bf16_draft_kv(spec)
++
++    @classmethod
++    def apply_options(cls, spec: "SpeculativeConfig") -> None:
++        super().apply_options(spec)
++        cls._enforce_bf16_draft_kv(spec)

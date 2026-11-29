@@ -1,0 +1,24 @@
+.env
+.scratch/
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+*.trace.json.gz
+*.core
+campaigns/*/raw_traces/
+campaigns/*/tmp/
+
+# Large raw pod logs/traces (kept locally under campaigns/*/prs/*/ for inspection, not committed)
+campaigns/*/prs/*/node0_fwd_evidence/
+campaigns/*/prs/*/node1_evidence/
+campaigns/*/prs/*/v2_evidence/
+campaigns/*/prs/*/v3_evidence/
+campaigns/*/prs/*/evidence/
+campaigns/*/prs/*/final_fwd_evidence/
+campaigns/*/prs/*/final_serve_evidence/
+campaigns/*/prs/*/final_extensible_evidence/
+campaigns/*/prs/*/p4_evidence/

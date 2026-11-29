@@ -1,0 +1,1508 @@
+From 3ee9f618fffe384115a8359850254ecd5d1cdda6 Mon Sep 17 00:00:00 2001
+From: Johnson Shi <13926417+johnsonshi@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 12:38:16 +0000
+Subject: [PATCH] Inkling 2: optimize Triton relative attention and split-KV
+ prefill on A100 (SM80)
+
+Isolate the Ampere (SM80) BF16/FP16 relative-attention Triton kernel in
+ops/attention_sm80.py (leaving _rel_attention_kernel in ops/attention_sm90.py
+untouched with 18/18 sampled Hopper/Blackwell/SM120 PTX instruction bodies
+byte-identical): coalesced K loads along D, single-page block-table lookup
+when PAGE % BLOCK_N == 0, two-phase no-mask/no-bias interior loop on
+WINDOW == 0, and SM80 launch configs. Add exact-SM80 (device-local check)
+fused MODE_GATED Triton prefill and split-KV prefill (plan_triton_prefill_splits
+using prefill query lengths + rel_prefill_attention) for long underfilled
+full-attention contexts on SM80, with input-stride and large-GQA guards and
+full 1..16 split oracle + CUDA graph replay coverage.
+
+Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>
+Signed-off-by: Johnson Shi <13926417+johnsonshi@users.noreply.github.com>
+---
+ tests/models/inkling2/test_attention.py       | 671 +++++++++++++++++-
+ vllm/models/inkling2/nvidia/attention.py      |  70 ++
+ vllm/models/inkling2/nvidia/ops/attention.py  | 143 ++++
+ .../inkling2/nvidia/ops/attention_sm80.py     | 437 ++++++++++++
+ .../inkling2/nvidia/ops/attention_sm90.py     |  27 +
+ 5 files changed, 1340 insertions(+), 8 deletions(-)
+ create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm80.py
+
+diff --git a/tests/models/inkling2/test_attention.py b/tests/models/inkling2/test_attention.py
+index 8660aed74c..5134ee2baf 100644
+--- a/tests/models/inkling2/test_attention.py
++++ b/tests/models/inkling2/test_attention.py
+@@ -15,9 +15,13 @@ from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
+ from vllm.platforms import current_platform
+ 
+ _cap = current_platform.get_device_capability() if current_platform.is_cuda() else None
+-requires_sm90 = pytest.mark.skipif(
+-    _cap is None or _cap.major not in (9, 10, 11, 12),
+-    reason="Inkling2 attention requires Hopper or Blackwell",
++requires_sm80 = pytest.mark.skipif(
++    _cap is None or _cap.major < 8,
++    reason="Inkling2 attention requires Ampere or newer",
++)
++requires_native_e4m3 = pytest.mark.skipif(
++    _cap is None or _cap.to_int() < 89,
++    reason="Native E4M3 KV requires Ada, Hopper or Blackwell (SM89+)",
+ )
+ 
+ HEAD_DIM = 128
+@@ -93,7 +97,7 @@ def _ref_attention(
+     return out, lse
+ 
+ 
+-@requires_sm90
++@requires_native_e4m3
+ def test_e4m3_kv_load_preserves_all_byte_values_and_masks():
+     from vllm.models.inkling2.nvidia.ops.attention_sm90 import _load_fp8_kv
+     from vllm.triton_utils import tl, triton
+@@ -115,7 +119,7 @@ def test_e4m3_kv_load_preserves_all_byte_values_and_masks():
+     assert torch.equal(output[~nan].view(torch.int16), expected[~nan].view(torch.int16))
+ 
+ 
+-@requires_sm90
++@requires_sm80
+ @pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float8_e4m3fn])
+ @pytest.mark.parametrize("query_len,splits", [(37, 1), (1, 1), (1, 3), (8, 1), (8, 3)])
+ @pytest.mark.parametrize("window", [0, 1024])
+@@ -130,6 +134,8 @@ def test_portable_attention_dequantizes_kv_before_mma(
+         rel_attention,
+     )
+ 
++    if cache_dtype == torch.float8_e4m3fn and (_cap is None or _cap.to_int() < 89):
++        pytest.skip("Native E4M3 KV requires SM89+")
+     torch.manual_seed(42)
+     heads, kv_heads, page, dim = 24, 8, 16, 128
+     q = torch.randn(query_len, heads, dim, device="cuda").bfloat16()
+@@ -172,7 +178,7 @@ def test_portable_attention_dequantizes_kv_before_mma(
+         torch.testing.assert_close(observed, reference, atol=0, rtol=0)
+ 
+ 
+-@requires_sm90
++@requires_sm80
+ @pytest.mark.parametrize(
+     "num_heads,num_kv_heads,block_size,window_left,scenario",
+     [
+@@ -292,7 +298,7 @@ def test_inkling2_rel_attention(
+     torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=1e-5)
+ 
+ 
+-@requires_sm90
++@requires_sm80
+ @pytest.mark.parametrize(
+     "num_heads,num_kv_heads,window_left",
+     [
+@@ -386,7 +392,7 @@ def test_inkling2_rel_decode_attention(
+     assert (out[num_tokens:] == 0).all()
+ 
+ 
+-@requires_sm90
++@requires_sm80
+ @pytest.mark.parametrize("is_local", [False, True])
+ @pytest.mark.parametrize("num_splits", [1, 9])
+ @torch.inference_mode()
+@@ -524,3 +530,652 @@ def test_gate_sink(num_tokens):
+     expected = output.view(num_tokens, -1) * torch.sigmoid(gate.float()) * scale
+     assert actual.dtype == torch.bfloat16
+     torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
++def test_plan_triton_prefill_splits(monkeypatch):
++    import vllm.envs as envs
++    from vllm.models.inkling2.nvidia.ops.attention import plan_triton_prefill_splits
++
++    monkeypatch.setattr(
++        "vllm.models.inkling2.nvidia.ops.attention.num_compute_units", lambda: 108
++    )
++    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
++    # Local SWA, short contexts, and non-positive query length never split.
++    assert plan_triton_prefill_splits(True, 128, 128, 65536, 1, 24, 8, 128) == 1
++    assert plan_triton_prefill_splits(False, 128, 128, 1024, 1, 24, 8, 128) == 1
++    assert plan_triton_prefill_splits(False, 128, 0, 65536, 1, 24, 8, 128) == 1
++    # Full GPU saturation stays single-split.
++    assert plan_triton_prefill_splits(False, 4096, 4096, 4096, 1, 24, 8, 128) == 1
++    assert plan_triton_prefill_splits(False, 512, 512, 65536, 1, 24, 8, 128) == 1
++    # Underfilled long full-attention prefix hit splits by a power of two.
++    splits = plan_triton_prefill_splits(False, 128, 128, 65536, 1, 24, 8, 128)
++    assert splits in (4, 8, 16)
++    # Batch-invariant mode disables split-KV prefill.
++    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
++    assert plan_triton_prefill_splits(False, 128, 128, 65536, 1, 24, 8, 128) == 1
++
++
++@requires_sm80
++@pytest.mark.parametrize("window", [0, 1024])
++@pytest.mark.parametrize("num_splits", [1, 2, 4, 8])
++@pytest.mark.parametrize("page_size", [16, 64])
++@torch.inference_mode()
++def test_rel_prefill_attention_matches_pytorch_reference(window, num_splits, page_size):
++    """Fused and split-KV Triton prefill match an independent PyTorch oracle."""
++    from vllm.models.inkling2.nvidia.ops.attention import rel_prefill_attention
++
++    torch.manual_seed(17)
++    num_heads, num_kv_heads, head_dim = 6, 2, 128
++    q_lens = [135, 37]
++    pasts = [2100, 0]
++    seqs = [(ql, p + ql) for p, ql in zip(pasts, q_lens)]
++    actual_tokens = sum(q_lens)
++    pad_tokens = 11
++    total_tokens = actual_tokens + pad_tokens
++    seqlens = [kv for _, kv in seqs]
++    max_blocks = max((s + page_size - 1) // page_size for s in seqlens)
++
++    q = (
++        torch.randn(
++            total_tokens, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.2
++    )
++    total_blocks = max_blocks * len(q_lens) + 4
++    k_cache = (
++        torch.randn(
++            total_blocks,
++            page_size,
++            num_kv_heads,
++            head_dim,
++            device="cuda",
++            dtype=torch.bfloat16,
++        )
++        * 0.2
++    )
++    v_cache = (
++        torch.randn(
++            total_blocks,
++            page_size,
++            num_kv_heads,
++            head_dim,
++            device="cuda",
++            dtype=torch.bfloat16,
++        )
++        * 0.2
++    )
++    # Row-strided (non-contiguous) gate and sinks with trailing padding columns.
++    gate_buf = torch.randn(
++        total_tokens, num_heads * head_dim + 16, device="cuda", dtype=torch.bfloat16
++    )
++    sinks_buf = torch.randn(
++        total_tokens, num_heads + 4, device="cuda", dtype=torch.bfloat16
++    )
++    gate = gate_buf[:, : num_heads * head_dim]
++    sinks = sinks_buf[:, :num_heads]
++
++    raw_bias = (
++        torch.randn(
++            actual_tokens, num_heads, REL_EXTENT, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.1
++    )
++    # shear_rel_logits fills invalid cells with NaN/-inf sentinels.
++    rel_sheared = shear_rel_logits(raw_bias, seqs, 128, window > 0)
++    block_table = torch.zeros(len(q_lens), max_blocks, device="cuda", dtype=torch.int32)
++    next_blk = 0
++    cu = [0]
++    for r, (ql, sl) in enumerate(seqs):
++        nb = (sl + page_size - 1) // page_size
++        block_table[r, :nb] = torch.arange(
++            next_blk, next_blk + nb, device="cuda", dtype=torch.int32
++        )
++        next_blk += nb
++        cu.append(cu[-1] + ql)
++
++    out = torch.full(
++        (total_tokens, num_heads * head_dim), 7.0, device="cuda", dtype=torch.bfloat16
++    )
++    scale = head_dim**-0.5
++    rel_prefill_attention(
++        q,
++        k_cache,
++        v_cache,
++        rel_sheared,
++        gate,
++        sinks,
++        out,
++        block_table=block_table,
++        cache_seqlens=torch.tensor(seqlens, device="cuda", dtype=torch.int32),
++        cu_seqlens_q=torch.tensor(cu, device="cuda", dtype=torch.int32),
++        max_query_len=max(q_lens),
++        num_actual_tokens=actual_tokens,
++        softmax_scale=scale,
++        window=window,
++        num_splits=num_splits,
++    )
++
++    ref_o, ref_lse = _ref_attention(
++        q[:actual_tokens],
++        k_cache,
++        v_cache,
++        raw_bias,
++        seqs,
++        block_table,
++        scale,
++        window - 1 if window > 0 else None,
++    )
++    ref = (
++        ref_o.reshape(actual_tokens, num_heads * head_dim)
++        * torch.sigmoid(gate[:actual_tokens].float())
++        * torch.sigmoid(ref_lse - sinks[:actual_tokens].float()).repeat_interleave(
++            head_dim, dim=-1
++        )
++    ).to(torch.bfloat16)
++
++    torch.testing.assert_close(out[:actual_tokens], ref, atol=1e-2, rtol=1e-2)
++    assert (out[actual_tokens:] == 0).all()
++
++
++@requires_sm80
++@torch.inference_mode()
++def test_rel_prefill_attention_edge_cases_and_cudagraph():
++    """Covers empty prefill, block_d=32 combine, and CUDA graph replay."""
++    from vllm.models.inkling2.nvidia.ops.attention import rel_prefill_attention
++
++    torch.manual_seed(23)
++    num_heads, num_kv_heads, head_dim, page = 6, 2, 128, 64
++    # 1) num_actual_tokens == 0 zeroes output without launching kernels.
++    z_out = torch.full(
++        (4, num_heads * head_dim), 5.0, device="cuda", dtype=torch.bfloat16
++    )
++    empty_q = torch.empty(4, num_heads, head_dim, device="cuda", dtype=torch.bfloat16)
++    empty_kv = torch.empty(
++        1, page, num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
++    )
++    rel_prefill_attention(
++        empty_q,
++        empty_kv,
++        empty_kv,
++        torch.empty(
++            132, num_heads, REL_EXTENT + 256, device="cuda", dtype=torch.bfloat16
++        ),
++        torch.empty(4, num_heads * head_dim, device="cuda", dtype=torch.bfloat16),
++        torch.empty(4, num_heads, device="cuda", dtype=torch.bfloat16),
++        z_out,
++        block_table=torch.zeros(1, 1, device="cuda", dtype=torch.int32),
++        cache_seqlens=torch.zeros(1, device="cuda", dtype=torch.int32),
++        cu_seqlens_q=torch.zeros(2, device="cuda", dtype=torch.int32),
++        max_query_len=0,
++        num_actual_tokens=0,
++        softmax_scale=head_dim**-0.5,
++        window=0,
++        num_splits=1,
++    )
++    assert (z_out == 0).all()
++
++    # 2) Small grid (nt * H = 48 < 512 -> block_d=32) + CUDA graph replay.
++    ql, past = 8, 256
++    sl = past + ql
++    nb = (sl + page - 1) // page
++    seqs = [(ql, sl)]
++    q = torch.randn(ql, num_heads, head_dim, device="cuda", dtype=torch.bfloat16) * 0.2
++    kc = (
++        torch.randn(
++            nb, page, num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.2
++    )
++    vc = (
++        torch.randn(
++            nb, page, num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.2
++    )
++    gate = torch.randn(ql, num_heads * head_dim, device="cuda", dtype=torch.bfloat16)
++    sinks = torch.randn(ql, num_heads, device="cuda", dtype=torch.bfloat16)
++    raw_bias = (
++        torch.randn(ql, num_heads, REL_EXTENT, device="cuda", dtype=torch.bfloat16)
++        * 0.1
++    )
++    rel = shear_rel_logits(raw_bias, seqs, 128, False)
++    bt = torch.arange(nb, device="cuda", dtype=torch.int32).unsqueeze(0)
++    seqlens = torch.tensor([sl], device="cuda", dtype=torch.int32)
++    cu = torch.tensor([0, ql], device="cuda", dtype=torch.int32)
++    scale = head_dim**-0.5
++
++    for splits in (1, 4):
++        out_cg = torch.empty(
++            ql, num_heads * head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        out_eager = torch.empty_like(out_cg)
++        # Warmup before capture
++        rel_prefill_attention(
++            q,
++            kc,
++            vc,
++            rel,
++            gate,
++            sinks,
++            out_cg,
++            block_table=bt,
++            cache_seqlens=seqlens,
++            cu_seqlens_q=cu,
++            max_query_len=ql,
++            num_actual_tokens=ql,
++            softmax_scale=scale,
++            window=0,
++            num_splits=splits,
++        )
++        g = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(g):
++            rel_prefill_attention(
++                q,
++                kc,
++                vc,
++                rel,
++                gate,
++                sinks,
++                out_cg,
++                block_table=bt,
++                cache_seqlens=seqlens,
++                cu_seqlens_q=cu,
++                max_query_len=ql,
++                num_actual_tokens=ql,
++                softmax_scale=scale,
++                window=0,
++                num_splits=splits,
++            )
++        # Mutate inputs in-place and verify replay matches eager bit-for-bit.
++        q.normal_(0.0, 0.2)
++        kc.normal_(0.0, 0.2)
++        vc.normal_(0.0, 0.2)
++        gate.normal_(0.0, 1.0)
++        sinks.normal_(0.0, 1.0)
++        g.replay()
++        rel_prefill_attention(
++            q,
++            kc,
++            vc,
++            rel,
++            gate,
++            sinks,
++            out_eager,
++            block_table=bt,
++            cache_seqlens=seqlens,
++            cu_seqlens_q=cu,
++            max_query_len=ql,
++            num_actual_tokens=ql,
++            softmax_scale=scale,
++            window=0,
++            num_splits=splits,
++        )
++        torch.testing.assert_close(out_cg, out_eager, atol=0, rtol=0)
++
++
++@requires_sm80
++@pytest.mark.parametrize("window", [0, 1024])
++@pytest.mark.parametrize("sl", [512, 2048])
++@torch.inference_mode()
++def test_rel_attention_all_neg_inf_bias_produces_no_nan(window, sl):
++    """All -inf relative bias stays NaN-free (sl=512 hits m_new==-inf on window=0)."""
++    from vllm.models.inkling2.nvidia.ops.attention import rel_prefill_attention
++    from vllm.models.inkling2.nvidia.ops.attention_sm90 import (
++        MODE_OUT_LSE,
++        rel_attention,
++    )
++
++    num_heads, num_kv_heads, head_dim, page = 6, 2, 128, 64
++    ql = 128
++    nb = sl // page
++    q = torch.randn(ql, num_heads, head_dim, device="cuda", dtype=torch.bfloat16) * 0.2
++    kc = (
++        torch.randn(
++            nb, page, num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.2
++    )
++    vc = (
++        torch.randn(
++            nb, page, num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.2
++    )
++    rel = torch.full(
++        (ql + 128, num_heads, REL_EXTENT + 256),
++        float("-inf"),
++        device="cuda",
++        dtype=torch.bfloat16,
++    )
++    bt = torch.arange(nb, device="cuda", dtype=torch.int32).unsqueeze(0)
++    seqlens = torch.tensor([sl], device="cuda", dtype=torch.int32)
++    cu = torch.tensor([0, ql], device="cuda", dtype=torch.int32)
++    out = torch.empty(ql, num_heads, head_dim, device="cuda", dtype=torch.float32)
++    lse = torch.empty(num_heads, ql, device="cuda", dtype=torch.float32)
++
++    rel_attention(
++        q,
++        kc,
++        vc,
++        out,
++        lse,
++        rel,
++        block_table=bt,
++        cache_seqlens=seqlens,
++        cu_seqlens_q=cu,
++        max_query_len=ql,
++        softmax_scale=head_dim**-0.5,
++        window=window,
++        num_splits=1,
++        mode=MODE_OUT_LSE,
++    )
++    assert not torch.isnan(out).any()
++    assert not torch.isnan(lse).any()
++    if sl <= REL_EXTENT:
++        assert (out == 0).all()
++        assert torch.isneginf(lse).all()
++
++    # Also verify split-KV prefill combine path stays NaN-free.
++    gate = torch.zeros(ql, num_heads * head_dim, device="cuda", dtype=torch.bfloat16)
++    sinks = torch.zeros(ql, num_heads, device="cuda", dtype=torch.bfloat16)
++    out_split = torch.full(
++        (ql, num_heads * head_dim), 3.0, device="cuda", dtype=torch.bfloat16
++    )
++    rel_prefill_attention(
++        q,
++        kc,
++        vc,
++        rel,
++        gate,
++        sinks,
++        out_split,
++        block_table=bt,
++        cache_seqlens=seqlens,
++        cu_seqlens_q=cu,
++        max_query_len=ql,
++        num_actual_tokens=ql,
++        softmax_scale=head_dim**-0.5,
++        window=window,
++        num_splits=4,
++    )
++    assert not torch.isnan(out_split).any()
++    if sl <= REL_EXTENT:
++        assert (out_split == 0).all()
++
++
++@requires_sm80
++@torch.inference_mode()
++def test_triton_prefill_attention_mixed_decode_and_prefill(tmp_path, dist_init):
++    """Mixed decode+prefill batch rebases cu_seqlens_q using real layer/cache layout."""
++    import json
++
++    import numpy as np
++
++    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
++    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
++    from vllm.models.inkling2.configs import Inkling2ModelConfig
++    from vllm.models.inkling2.nvidia.attention import (
++        Inkling2Attention,
++        Inkling2AttentionMetadata,
++    )
++
++    torch.manual_seed(31)
++    num_heads, num_kv_heads, head_dim, page = 6, 2, 128, 64
++    # Request 0: decode (q_len=1, kv_len=100); Request 1: prefill (q_len=40, kv_len=300)
++    num_decodes, num_decode_tokens = 1, 1
++    prefill_ql, prefill_sl = 40, 300
++    total_actual = num_decode_tokens + prefill_ql
++    pad = 5
++    total_tokens = total_actual + pad
++    nb0, nb1 = (100 + page - 1) // page, (prefill_sl + page - 1) // page
++    max_blocks = max(nb0, nb1)
++
++    tiny_cfg = {
++        "architectures": ["Inkling2ForConditionalGeneration"],
++        "model_type": "inkling2",
++        "eos_token_id": 1,
++        "text_config": {
++            "torch_dtype": "bfloat16",
++            "hidden_size": 512,
++            "num_hidden_layers": 1,
++            "local_layer_ids": [],
++            "sliding_window_size": 128,
++            "vocab_size": 1024,
++            "unpadded_vocab_size": 1000,
++            "num_attention_heads": num_heads,
++            "num_key_value_heads": num_kv_heads,
++            "head_dim": head_dim,
++            "rel_extent": REL_EXTENT,
++            "n_routed_experts": 16,
++            "num_experts_per_tok": 8,
++            "intermediate_size": 256,
++        },
++    }
++    (tmp_path / "config.json").write_text(json.dumps(tiny_cfg))
++    vllm_cfg = VllmConfig(
++        model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
++    )
++    cfg = Inkling2ModelConfig(**tiny_cfg["text_config"])
++    with set_current_vllm_config(vllm_cfg), torch.device("cuda"):
++        conv_state = InklingConvState(
++            num_kv_heads=num_kv_heads,
++            head_dim=head_dim,
++            hidden_size=cfg.hidden_size,
++            kernel_size=cfg.sconv_kernel_size,
++            prefix="test_mixed_prefill.conv_state",
++        )
++        attn = Inkling2Attention(
++            cfg,
++            is_local=False,
++            conv_state=conv_state,
++            prefix="test_mixed_prefill.attn",
++        )
++
++    q = (
++        torch.randn(
++            total_tokens, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.2
++    )
++    # Real production Inkling2 KV cache layout: (blocks, kv_heads, page, 2 * head_dim).
++    kv_cache = (
++        torch.randn(
++            nb0 + nb1 + 2,
++            num_kv_heads,
++            page,
++            2 * head_dim,
++            device="cuda",
++            dtype=torch.bfloat16,
++        )
++        * 0.2
++    )
++    gate = torch.randn(
++        total_tokens, num_heads * head_dim, device="cuda", dtype=torch.bfloat16
++    )
++    sinks = torch.randn(total_tokens, num_heads, device="cuda", dtype=torch.bfloat16)
++    raw_bias = (
++        torch.randn(
++            total_actual, num_heads, REL_EXTENT, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.1
++    )
++    rel_sheared = shear_rel_logits(
++        raw_bias, [(1, 100), (prefill_ql, prefill_sl)], 128, False
++    )
++
++    bt = torch.zeros(2, max_blocks, device="cuda", dtype=torch.int32)
++    bt[0, :nb0] = torch.arange(0, nb0, device="cuda", dtype=torch.int32)
++    bt[1, :nb1] = torch.arange(nb0, nb0 + nb1, device="cuda", dtype=torch.int32)
++    md = Inkling2AttentionMetadata(
++        num_actual_tokens=total_actual,
++        max_query_len=512,
++        query_start_loc=torch.tensor(
++            [0, 1, total_actual], device="cuda", dtype=torch.int32
++        ),
++        max_seq_len=prefill_sl,
++        seq_lens=torch.tensor([100, prefill_sl], device="cuda", dtype=torch.int32),
++        block_table=bt,
++        slot_mapping=torch.zeros(total_tokens, device="cuda", dtype=torch.int64),
++        num_decode_reqs=num_decodes,
++        num_prefill_reqs=1,
++        num_decode_tokens=num_decode_tokens,
++        num_prefill_tokens=prefill_ql,
++        seq_lens_cpu=np.array([100, prefill_sl], dtype=np.int32),
++        query_lens_cpu=np.array([1, prefill_ql], dtype=np.int64),
++    )
++    out = torch.full(
++        (total_tokens, num_heads * head_dim), 9.0, device="cuda", dtype=torch.bfloat16
++    )
++    attn._triton_prefill_attention(
++        md,
++        kv_cache,
++        q[num_decode_tokens:],
++        rel_sheared[num_decode_tokens:],
++        gate[num_decode_tokens:],
++        sinks[num_decode_tokens:],
++        out[num_decode_tokens:],
++        num_decodes,
++    )
++
++    k_cache, v_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
++    ref_o, ref_lse = _ref_attention(
++        q[num_decode_tokens:total_actual],
++        k_cache,
++        v_cache,
++        raw_bias[num_decode_tokens:],
++        [(prefill_ql, prefill_sl)],
++        bt[1:],
++        head_dim**-0.5,
++        None,
++    )
++    ref = (
++        ref_o.reshape(prefill_ql, num_heads * head_dim)
++        * torch.sigmoid(gate[num_decode_tokens:total_actual].float())
++        * torch.sigmoid(
++            ref_lse - sinks[num_decode_tokens:total_actual].float()
++        ).repeat_interleave(head_dim, dim=-1)
++    ).to(torch.bfloat16)
++    torch.testing.assert_close(
++        out[num_decode_tokens:total_actual], ref, atol=1e-2, rtol=1e-2
++    )
++    assert (out[total_actual:] == 0).all()
++
++
++@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
++def test_sm80_launch_config_and_prefill_planner_handle_large_gqa_group(monkeypatch):
++    """Large GQA (G=128) exercises split_bm and keeps tokens_per_tile >= 1."""
++    import vllm.envs as envs
++    from vllm.models.inkling2.nvidia.ops.attention import plan_triton_prefill_splits
++    from vllm.models.inkling2.nvidia.ops.attention_sm80 import sm80_launch_config
++
++    monkeypatch.setattr(
++        "vllm.models.inkling2.nvidia.ops.attention.num_compute_units", lambda: 108
++    )
++    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
++    for group in (1, 3, 8, 64, 128):
++        for window in (0, 1024):
++            for splits in (1, 2):
++                bm, _, _, _ = sm80_launch_config(128, group, window, splits)
++                assert bm >= group and bm // group >= 1
++    # max_query_len=16 -> base_ctas=16 < 97 so split_bm is actually exercised for G=128.
++    splits = plan_triton_prefill_splits(False, 16, 16, 65536, 1, 128, 1, 128)
++    assert splits >= 2 and (splits & (splits - 1)) == 0
++
++
++@requires_sm80
++@torch.inference_mode()
++def test_rel_prefill_attention_16_splits_long_context_matches_reference():
++    """Headline 16-split prefill over uneven long contexts matches PyTorch oracle."""
++    from vllm.models.inkling2.nvidia.ops.attention import rel_prefill_attention
++
++    torch.manual_seed(41)
++    num_heads, num_kv_heads, head_dim, page_size = 6, 2, 128, 64
++    q_lens = [128, 19]
++    pasts = [3968, 2500]
++    seqs = [(ql, p + ql) for p, ql in zip(pasts, q_lens)]
++    actual_tokens = sum(q_lens)
++    seqlens = [kv for _, kv in seqs]
++    max_blocks = max((s + page_size - 1) // page_size for s in seqlens)
++
++    q = (
++        torch.randn(
++            actual_tokens, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.2
++    )
++    total_blocks = sum((s + page_size - 1) // page_size for s in seqlens) + 2
++    k_cache = (
++        torch.randn(
++            total_blocks,
++            page_size,
++            num_kv_heads,
++            head_dim,
++            device="cuda",
++            dtype=torch.bfloat16,
++        )
++        * 0.2
++    )
++    v_cache = (
++        torch.randn(
++            total_blocks,
++            page_size,
++            num_kv_heads,
++            head_dim,
++            device="cuda",
++            dtype=torch.bfloat16,
++        )
++        * 0.2
++    )
++    gate = torch.randn(
++        actual_tokens, num_heads * head_dim, device="cuda", dtype=torch.bfloat16
++    )
++    sinks = torch.randn(actual_tokens, num_heads, device="cuda", dtype=torch.bfloat16)
++    raw_bias = (
++        torch.randn(
++            actual_tokens, num_heads, REL_EXTENT, device="cuda", dtype=torch.bfloat16
++        )
++        * 0.1
++    )
++    rel_sheared = shear_rel_logits(raw_bias, seqs, 128, False)
++
++    bt = torch.zeros(len(seqs), max_blocks, device="cuda", dtype=torch.int32)
++    next_blk, cu = 0, [0]
++    for r, (ql, sl) in enumerate(seqs):
++        nb = (sl + page_size - 1) // page_size
++        bt[r, :nb] = torch.arange(
++            next_blk, next_blk + nb, device="cuda", dtype=torch.int32
++        )
++        next_blk += nb
++        cu.append(cu[-1] + ql)
++
++    out = torch.full(
++        (actual_tokens, num_heads * head_dim), 5.0, device="cuda", dtype=torch.bfloat16
++    )
++    scale = head_dim**-0.5
++    rel_prefill_attention(
++        q,
++        k_cache,
++        v_cache,
++        rel_sheared,
++        gate,
++        sinks,
++        out,
++        block_table=bt,
++        cache_seqlens=torch.tensor(seqlens, device="cuda", dtype=torch.int32),
++        cu_seqlens_q=torch.tensor(cu, device="cuda", dtype=torch.int32),
++        max_query_len=max(q_lens),
++        num_actual_tokens=actual_tokens,
++        softmax_scale=scale,
++        window=0,
++        num_splits=16,
++    )
++    ref_o, ref_lse = _ref_attention(
++        q, k_cache, v_cache, raw_bias, seqs, bt, scale, None
++    )
++    ref = (
++        ref_o.reshape(actual_tokens, num_heads * head_dim)
++        * torch.sigmoid(gate.float())
++        * torch.sigmoid(ref_lse - sinks.float()).repeat_interleave(head_dim, dim=-1)
++    ).to(torch.bfloat16)
++    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+diff --git a/vllm/models/inkling2/nvidia/attention.py b/vllm/models/inkling2/nvidia/attention.py
+index d1fdc61364..c68569028a 100644
+--- a/vllm/models/inkling2/nvidia/attention.py
++++ b/vllm/models/inkling2/nvidia/attention.py
+@@ -56,7 +56,9 @@ from .ops.attention import (
+     gate_sink,
+     plan_attention,
+     plan_decode_attention,
++    plan_triton_prefill_splits,
+     rel_decode_attention,
++    rel_prefill_attention,
+ )
+ from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
+ from .ops.linear import linear
+@@ -497,6 +499,21 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+                 num_decodes,
+             )
+         if num_decode_tokens < num_tokens:
++            if current_platform.is_device_capability(80, device_id=q.device.index or 0):
++                if md is None:
++                    output[num_decode_tokens:].zero_()
++                else:
++                    self._triton_prefill_attention(
++                        md,
++                        kv_cache,
++                        clipped_q[num_decode_tokens:],
++                        rel_logits[num_decode_tokens:],
++                        gate[num_decode_tokens:],
++                        sinks[num_decode_tokens:],
++                        output[num_decode_tokens:],
++                        num_decodes,
++                    )
++                return
+             out = q.new_empty(
+                 (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
+                 dtype=torch.float32,
+@@ -596,6 +613,59 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+             num_splits=num_splits,
+         )
+ 
++    def _triton_prefill_attention(
++        self,
++        md: Inkling2AttentionMetadata,
++        kv_cache: torch.Tensor,
++        q: torch.Tensor,
++        rel_logits: torch.Tensor,
++        gate: torch.Tensor,
++        sinks: torch.Tensor,
++        output: torch.Tensor,
++        num_decodes: int,
++    ) -> None:
++        """Triton prefill attention (fused gate/sink, with split-KV on long
++        underfilled full-attention contexts)."""
++        num_decode_tokens = md.num_decode_tokens if num_decodes else 0
++        nt = md.num_actual_tokens - num_decode_tokens
++        cu_seqlens_q = md.query_start_loc[num_decodes:]
++        if num_decodes:
++            cu_seqlens_q = cu_seqlens_q - num_decode_tokens
++        key_cache, value_cache = self._split_kv_cache(kv_cache)
++        prefill_seqlens = md.seq_lens_cpu[num_decodes:]
++        max_seqlen_k = int(prefill_seqlens.max()) if prefill_seqlens.size else 0
++        prefill_q_lens = md.query_lens_cpu[num_decodes:]
++        prefill_max_q = (
++            int(prefill_q_lens.max()) if prefill_q_lens.size else md.max_query_len
++        )
++        num_splits = plan_triton_prefill_splits(
++            self.is_local,
++            nt,
++            prefill_max_q,
++            max_seqlen_k,
++            int(prefill_seqlens.size),
++            self.num_heads,
++            self.num_kv_heads,
++            self.head_dim,
++        )
++        rel_prefill_attention(
++            q,
++            key_cache,
++            value_cache,
++            rel_logits,
++            gate,
++            sinks,
++            output,
++            block_table=md.block_table[num_decodes:],
++            cache_seqlens=md.seq_lens[num_decodes:],
++            cu_seqlens_q=cu_seqlens_q,
++            max_query_len=md.max_query_len,
++            num_actual_tokens=nt,
++            softmax_scale=self.scaling,
++            window=self.sliding_window if self.is_local else 0,
++            num_splits=num_splits,
++        )
++
+     def _fa4_attention(
+         self,
+         md: FlashAttentionMetadata,
+diff --git a/vllm/models/inkling2/nvidia/ops/attention.py b/vllm/models/inkling2/nvidia/ops/attention.py
+index 3a1a024cdf..a4db9712a0 100644
+--- a/vllm/models/inkling2/nvidia/ops/attention.py
++++ b/vllm/models/inkling2/nvidia/ops/attention.py
+@@ -10,6 +10,7 @@ import numpy as np
+ import torch
+ from packaging import version
+ 
++import vllm.envs as envs
+ from vllm.config import VllmConfig
+ from vllm.distributed import get_tensor_model_parallel_world_size
+ from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+@@ -23,6 +24,7 @@ from vllm.utils.platform_utils import num_compute_units
+ from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+ 
+ from . import use_sm100_kernels
++from .attention_sm80 import sm80_launch_config
+ from .attention_sm90 import MODE_GATED, MODE_PARTIAL, rel_attention
+ 
+ TRITON_39 = HAS_TRITON and (version.parse(triton.__version__) >= version.parse("3.9.0"))
+@@ -1402,3 +1404,144 @@ def _launch_rel_verify(
+         num_warps=4,
+         launch_pdl=True,
+     )
++
++
++def plan_triton_prefill_splits(
++    is_local: bool,
++    num_tokens: int,
++    max_query_len: int,
++    max_seqlen_k: int,
++    num_reqs: int,
++    num_heads: int,
++    num_kv_heads: int,
++    head_dim: int,
++) -> int:
++    """Return power-of-two KV split count in `{1, 2, 4, 8, 16}` for Triton
++    prefill when query tiles underfill the GPU on long full-attention contexts."""
++    if (
++        is_local
++        or envs.VLLM_BATCH_INVARIANT
++        or max_seqlen_k < 2048
++        or max_query_len <= 0
++        or num_tokens <= 0
++        or num_reqs <= 0
++    ):
++        return 1
++    group = num_heads // num_kv_heads
++    if group <= 0 or group > 128:
++        return 1
++    base_bm = sm80_launch_config(max_query_len, group, 0, 1)[0]
++    if base_bm < group:
++        return 1
++    base_ctas = triton.cdiv(max_query_len, base_bm // group) * num_kv_heads * num_reqs
++    num_sms = num_compute_units()
++    if base_ctas * 10 >= num_sms * 9:
++        return 1
++    split_bm = sm80_launch_config(max_query_len, group, 0, 2)[0]
++    if split_bm < group:
++        return 1
++    split_ctas = triton.cdiv(max_query_len, split_bm // group) * num_kv_heads * num_reqs
++    partial_bytes = num_tokens * num_heads * head_dim * 4
++    max_mem_splits = max(1, (2**28) // max(partial_bytes, 1))
++    max_kv_splits = max(1, max_seqlen_k // (64 * 32))
++    want = max(1, triton.cdiv(8 * num_sms, max(split_ctas, 1)))
++    cap = min(16, max_mem_splits, max_kv_splits, want)
++    return 1 << (cap.bit_length() - 1) if cap >= 2 else 1
++
++
++def rel_prefill_attention(
++    q: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    rel_logits: torch.Tensor,
++    gate: torch.Tensor,
++    sinks: torch.Tensor,
++    out: torch.Tensor,
++    *,
++    block_table: torch.Tensor,
++    cache_seqlens: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    max_query_len: int,
++    num_actual_tokens: int,
++    softmax_scale: float,
++    window: int,
++    num_splits: int,
++) -> None:
++    """Triton prefill attention fused with gate/sink (single split) or split-KV
++    partials merged by `_rel_decode_combine_kernel`."""
++    if num_actual_tokens <= 0:
++        out.zero_()
++        return
++    num_heads, head_dim = q.shape[1], q.shape[2]
++    assert out.is_contiguous()
++    assert gate.stride(1) == sinks.stride(1) == 1
++    if num_splits <= 1:
++        rel_attention(
++            q[:num_actual_tokens],
++            key_cache,
++            value_cache,
++            out[:num_actual_tokens],
++            None,
++            rel_logits,
++            gate[:num_actual_tokens],
++            sinks[:num_actual_tokens],
++            block_table=block_table,
++            cache_seqlens=cache_seqlens,
++            cu_seqlens_q=cu_seqlens_q,
++            max_query_len=max_query_len,
++            softmax_scale=softmax_scale,
++            window=window,
++            num_splits=1,
++            mode=MODE_GATED,
++        )
++        out[num_actual_tokens:].zero_()
++        return
++    o_part = q.new_empty(
++        (num_splits, num_actual_tokens, num_heads, head_dim), dtype=torch.float32
++    )
++    lse_part = q.new_empty(
++        (num_splits, num_actual_tokens, num_heads), dtype=torch.float32
++    )
++    rel_attention(
++        q[:num_actual_tokens],
++        key_cache,
++        value_cache,
++        o_part,
++        lse_part,
++        rel_logits,
++        gate[:num_actual_tokens],
++        sinks[:num_actual_tokens],
++        block_table=block_table,
++        cache_seqlens=cache_seqlens,
++        cu_seqlens_q=cu_seqlens_q,
++        max_query_len=max_query_len,
++        softmax_scale=softmax_scale,
++        window=window,
++        num_splits=num_splits,
++        mode=MODE_PARTIAL,
++    )
++    if num_actual_tokens * num_heads >= 512:
++        block_d, num_warps = head_dim, 2 if num_splits > 32 else 1
++    else:
++        block_d, num_warps = 32, 4
++    assert head_dim % block_d == 0
++    _rel_decode_combine_kernel[(num_actual_tokens, num_heads, head_dim // block_d)](
++        o_part,
++        lse_part,
++        gate[:num_actual_tokens],
++        sinks[:num_actual_tokens],
++        out[:num_actual_tokens],
++        num_actual_tokens,
++        num_actual_tokens,
++        gate.stride(0),
++        sinks.stride(0),
++        H=num_heads,
++        D=head_dim,
++        NUM_SPLITS=num_splits,
++        BLOCK_S=triton.next_power_of_2(num_splits),
++        BLOCK_D=block_d,
++        GATED=True,
++        num_warps=num_warps,
++        launch_pdl=current_platform.is_arch_support_pdl(),
++    )
++    out[num_actual_tokens:].zero_()
+diff --git a/vllm/models/inkling2/nvidia/ops/attention_sm80.py b/vllm/models/inkling2/nvidia/ops/attention_sm80.py
+new file mode 100644
+index 0000000000..ed83f6531f
+--- /dev/null
++++ b/vllm/models/inkling2/nvidia/ops/attention_sm80.py
+@@ -0,0 +1,437 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Inkling2 relative-bias paged attention for Ampere (SM80) in Triton.
++
++Isolated SM80 specialization of `ops/attention_sm90.py` for BF16/FP16 KV
++caches: coalesced `K` loads along `D`, single-page block-table lookup when
++`PAGE` is a multiple of `BLOCK_N`, two-phase no-mask/no-bias interior loop
++for full-attention layers (`WINDOW == 0`), and A100 launch tuning.
++"""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++_SHEAR_TILE = tl.constexpr(128)
++
++MODE_OUT_LSE = 0
++MODE_GATED = 1
++MODE_PARTIAL = 2
++
++
++@triton.jit
++def _sigmoid(x):
++    return 1.0 / (1.0 + tl.exp2(-x * 1.4426950408889634))
++
++
++@triton.jit
++def _sm80_kv_loop(
++    q,
++    K,
++    V,
++    block_table,
++    kv_off,
++    offs_n,
++    offs_d,
++    row_valid,
++    seqlen_k,
++    qk_scale,
++    stride_kv_blk,
++    stride_kv_slot,
++    n_lo,
++    split,
++    num_splits,
++    rel_row,
++    pos,
++    i_start,
++    i_end,
++    m_i,
++    l_i,
++    acc,
++    E: tl.constexpr,
++    PAGE: tl.constexpr,
++    WINDOW: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    SINGLE_PAGE: tl.constexpr,
++    NEED_MASK: tl.constexpr,
++):
++    LOG2E: tl.constexpr = 1.4426950408889634
++    for i in range(i_start, i_end):
++        n = n_lo + split + i * num_splits
++        keys = n * BLOCK_N + offs_n
++        key_valid = keys < seqlen_k if NEED_MASK else (offs_n < BLOCK_N)
++        if SINGLE_PAGE:
++            page = tl.load(block_table + (n * BLOCK_N) // PAGE).to(tl.int64)
++            base = (
++                page * stride_kv_blk + ((n * BLOCK_N) % PAGE) * stride_kv_slot + kv_off
++            )
++            kv_ptrs = base + offs_n.to(tl.int64) * stride_kv_slot
++        else:
++            page = (
++                tl.load(block_table + keys // PAGE, mask=key_valid, other=0)
++                if NEED_MASK
++                else tl.load(block_table + keys // PAGE)
++            )
++            kv_ptrs = (
++                page.to(tl.int64) * stride_kv_blk
++                + (keys % PAGE) * stride_kv_slot
++                + kv_off
++            )
++        if NEED_MASK:
++            k = tl.load(
++                K + kv_ptrs[:, None] + offs_d[None, :],
++                mask=key_valid[:, None],
++                other=0.0,
++            ).to(q.dtype)
++        else:
++            k = tl.load(K + kv_ptrs[:, None] + offs_d[None, :]).to(q.dtype)
++
++        s = tl.dot(q, tl.trans(k)) * qk_scale
++        if NEED_MASK:
++            dist = pos[:, None] - keys[None, :]
++            visible = (dist >= 0) & key_valid[None, :]
++            if WINDOW > 0:
++                visible &= dist < WINDOW
++            in_extent = visible & (dist < E) & row_valid[:, None]
++            bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
++            s += bias.to(tl.float32) * LOG2E
++            s = tl.where(visible, s, float("-inf"))
++
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++        alpha = tl.exp2(m_i - m_safe)
++        p = tl.exp2(s - m_safe[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        if NEED_MASK:
++            v = tl.load(
++                V + kv_ptrs[:, None] + offs_d[None, :],
++                mask=key_valid[:, None],
++                other=0.0,
++            ).to(q.dtype)
++        else:
++            v = tl.load(V + kv_ptrs[:, None] + offs_d[None, :]).to(q.dtype)
++        acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
++        m_i = m_new
++    return m_i, l_i, acc
++
++
++@triton.jit(do_not_specialize_on_alignment=["SeqLens", "num_tokens", "stride_lse_h"])
++def _rel_attention_sm80_kernel(
++    Q,
++    K,
++    V,
++    Rel,
++    BlockTable,
++    SeqLens,
++    CuSeqlensQ,
++    Out,
++    Lse,
++    Gate,
++    Sink,
++    softmax_scale,
++    num_tokens,
++    num_splits,
++    stride_q_t,
++    stride_q_h,
++    stride_kv_blk,
++    stride_kv_slot,
++    stride_kv_h,
++    stride_rel_t,
++    stride_bt,
++    stride_out_t,
++    stride_out_h,
++    stride_lse_h,
++    stride_lse_t,
++    stride_gate,
++    stride_sink,
++    H: tl.constexpr,
++    G: tl.constexpr,
++    D: tl.constexpr,
++    E: tl.constexpr,
++    PAGE: tl.constexpr,
++    WINDOW: tl.constexpr,
++    MODE: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    TOKENS: tl.constexpr = BLOCK_M // G
++    E_PAD: tl.constexpr = E + 256
++    LOG2E: tl.constexpr = 1.4426950408889634
++    SINGLE_PAGE: tl.constexpr = (PAGE >= BLOCK_N) and (PAGE % BLOCK_N == 0)
++    m_tile = tl.program_id(0)
++    kv_head = tl.program_id(1) // num_splits
++    split = tl.program_id(1) % num_splits
++    req = tl.program_id(2)
++
++    q_start = tl.load(CuSeqlensQ + req)
++    q_end = tl.load(CuSeqlensQ + req + 1)
++    q_len = q_end - q_start
++    first_tok = m_tile * TOKENS
++    if first_tok >= q_len:
++        return
++    seqlen_k = tl.load(SeqLens + req)
++    past = seqlen_k - q_len
++
++    rows = tl.arange(0, BLOCK_M)
++    tok = first_tok + rows // G
++    row_valid = (rows < TOKENS * G) & (tok < q_len)
++    head = kv_head * G + rows % G
++    token = (q_start + tok).to(tl.int64)
++    pos = past + tok
++    pos_lo = past + first_tok
++    pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
++
++    n_lo = tl.maximum(pos_lo - (WINDOW - 1), 0) // BLOCK_N if WINDOW > 0 else 0
++    n_hi = (tl.maximum(tl.minimum(pos_hi + 1, seqlen_k), 0) + BLOCK_N - 1) // BLOCK_N
++    num_iters = tl.maximum(n_hi - n_lo - split + num_splits - 1, 0) // num_splits
++
++    offs_d = tl.arange(0, D)
++    offs_n = tl.arange(0, BLOCK_N)
++    q = tl.load(
++        Q + token[:, None] * stride_q_t + head[:, None] * stride_q_h + offs_d[None, :],
++        mask=row_valid[:, None],
++        other=0.0,
++    )
++    tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
++    rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
++    rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
++
++    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
++    l_i = tl.zeros([BLOCK_M], tl.float32)
++    acc = tl.zeros([BLOCK_M, D], tl.float32)
++    ctx = (
++        q,
++        K,
++        V,
++        BlockTable + req.to(tl.int64) * stride_bt,
++        kv_head * stride_kv_h,
++        offs_n,
++        offs_d,
++        row_valid,
++        seqlen_k,
++        softmax_scale * LOG2E,
++        stride_kv_blk,
++        stride_kv_slot,
++        n_lo,
++        split,
++        num_splits,
++    )
++    n_safe_hi = tl.maximum(tl.minimum(pos_lo + 1, seqlen_k), 0) // BLOCK_N
++
++    if WINDOW == 0:
++        # Interior blocks with dist >= E need neither causal mask nor relative bias.
++        n_bias_lo = tl.maximum(pos_lo - (E - 1), 0) // BLOCK_N
++        fast_lim = tl.minimum(n_bias_lo, n_safe_hi)
++        fast_iters = tl.minimum(
++            tl.maximum(fast_lim - n_lo - split + num_splits - 1, 0) // num_splits,
++            num_iters,
++        )
++        m_i, l_i, acc = _sm80_kv_loop(
++            *ctx,
++            Q,
++            rows,
++            0,
++            fast_iters,
++            m_i,
++            l_i,
++            acc,
++            E,
++            PAGE,
++            WINDOW,
++            BLOCK_N,
++            SINGLE_PAGE,
++            False,
++        )
++        m_i, l_i, acc = _sm80_kv_loop(
++            *ctx,
++            rel_row,
++            pos,
++            fast_iters,
++            num_iters,
++            m_i,
++            l_i,
++            acc,
++            E,
++            PAGE,
++            WINDOW,
++            BLOCK_N,
++            SINGLE_PAGE,
++            True,
++        )
++    else:
++        m_i, l_i, acc = _sm80_kv_loop(
++            *ctx,
++            rel_row,
++            pos,
++            0,
++            num_iters,
++            m_i,
++            l_i,
++            acc,
++            E,
++            PAGE,
++            WINDOW,
++            BLOCK_N,
++            SINGLE_PAGE,
++            True,
++        )
++
++    empty = l_i == 0.0
++    o = acc / tl.where(empty, 1.0, l_i)[:, None]
++    lse2 = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
++    ln2 = 0.6931471805599453
++    if MODE == 0:
++        tl.store(
++            Out
++            + token[:, None] * stride_out_t
++            + head[:, None] * stride_out_h
++            + offs_d[None, :],
++            o,
++            mask=row_valid[:, None],
++        )
++        tl.store(
++            Lse + head * stride_lse_h + token * stride_lse_t,
++            lse2 * ln2,
++            mask=row_valid,
++        )
++    elif MODE == 1:
++        g = tl.load(
++            Gate + token[:, None] * stride_gate + head[:, None] * D + offs_d[None, :],
++            mask=row_valid[:, None],
++            other=0.0,
++        ).to(tl.float32)
++        s = tl.load(Sink + token * stride_sink + head, mask=row_valid, other=0.0).to(
++            tl.float32
++        )
++        o = o * _sigmoid(g) * _sigmoid(lse2 * ln2 - s)[:, None]
++        tl.store(
++            Out + token[:, None] * stride_out_t + head[:, None] * D + offs_d[None, :],
++            o.to(Out.dtype.element_ty),
++            mask=row_valid[:, None],
++        )
++    else:
++        base_h = split.to(tl.int64) * num_tokens * H + token * H + head
++        tl.store(
++            Out + base_h[:, None] * D + offs_d[None, :], o, mask=row_valid[:, None]
++        )
++        tl.store(Lse + base_h, lse2, mask=row_valid)
++
++
++def _block_m(max_query_len: int, group: int) -> int:
++    rows = max(max_query_len, 1) * group
++    return 16 if rows <= 16 else 32 if rows <= 32 else 64 if rows <= 64 else 128
++
++
++def sm80_launch_config(
++    max_query_len: int, group: int, window: int, num_splits: int
++) -> tuple[int, int, int, int]:
++    """Return `(block_m, block_n, num_warps, num_stages)` tuned for A100 SM80."""
++    block_m = _block_m(max_query_len, group)
++    if block_m >= 128 and group <= 64 and (window > 0 or num_splits > 1):
++        return 64, 64, 4, 2
++    if block_m >= 128:
++        return 128, 64, 8, 3
++    if block_m == 32:
++        return 32, 64, 4, 3 if window == 0 else 2
++    if block_m == 16 and window == 0:
++        return 16, 64, 4, 3
++    if block_m == 16:
++        return 16, 128, 4, 2
++    return block_m, 64, 4, 2
++
++
++def rel_attention_sm80(
++    q: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    out: torch.Tensor,
++    lse: torch.Tensor | None,
++    rel_logits: torch.Tensor,
++    gate: torch.Tensor | None = None,
++    sinks: torch.Tensor | None = None,
++    *,
++    block_table: torch.Tensor,
++    cache_seqlens: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    max_query_len: int,
++    softmax_scale: float,
++    window: int,
++    num_splits: int,
++    mode: int,
++) -> None:
++    """Launch `_rel_attention_sm80_kernel` on Ampere SM80 for BF16/FP16 KV."""
++    num_tokens, num_heads, head_dim = q.shape
++    page, num_kv_heads = key_cache.shape[1:3]
++    group = num_heads // num_kv_heads
++    assert 1 <= group <= 128, f"Unsupported GQA group size {group}"
++    assert key_cache.dtype in (torch.bfloat16, torch.float16)
++    assert key_cache.dtype == value_cache.dtype
++    assert key_cache.stride() == value_cache.stride() and key_cache.stride(3) == 1
++    assert q.stride(2) == 1
++    assert mode != MODE_GATED or num_splits == 1
++    extent = rel_logits.shape[2] - 256
++    assert rel_logits.stride(1) == rel_logits.shape[2]
++    assert rel_logits.stride(2) == 1
++    if mode == MODE_GATED:
++        assert gate is not None and sinks is not None
++        assert gate.stride(1) == sinks.stride(1) == 1
++    gate = q if gate is None else gate
++    sinks = q if sinks is None else sinks
++    if lse is None:
++        lse = out
++    num_reqs = cache_seqlens.shape[0]
++    block_m, block_n, num_warps, num_stages = sm80_launch_config(
++        max_query_len, group, window, num_splits
++    )
++    assert block_m >= group
++    tokens_per_tile = block_m // group
++    grid = (
++        triton.cdiv(max_query_len, tokens_per_tile),
++        num_kv_heads * num_splits,
++        num_reqs,
++    )
++    if mode == MODE_OUT_LSE:
++        out_strides = (out.stride(0), out.stride(1), lse.stride(0), lse.stride(1))
++    elif mode == MODE_GATED:
++        assert out.is_contiguous()
++        out_strides = (out.stride(0), 0, 0, 0)
++    else:
++        assert out.is_contiguous() and lse.is_contiguous()
++        out_strides = (0, 0, 0, 0)
++    _rel_attention_sm80_kernel[grid](
++        q,
++        key_cache,
++        value_cache,
++        rel_logits,
++        block_table,
++        cache_seqlens,
++        cu_seqlens_q,
++        out,
++        lse,
++        gate,
++        sinks,
++        softmax_scale,
++        num_tokens,
++        num_splits,
++        q.stride(0),
++        q.stride(1),
++        key_cache.stride(0),
++        key_cache.stride(1),
++        key_cache.stride(2),
++        rel_logits.stride(0),
++        block_table.stride(0),
++        *out_strides,
++        gate.stride(0),
++        sinks.stride(0),
++        H=num_heads,
++        G=group,
++        D=head_dim,
++        E=extent,
++        PAGE=page,
++        WINDOW=window,
++        MODE=mode,
++        BLOCK_M=block_m,
++        BLOCK_N=block_n,
++        num_warps=num_warps,
++        num_stages=num_stages,
++    )
+diff --git a/vllm/models/inkling2/nvidia/ops/attention_sm90.py b/vllm/models/inkling2/nvidia/ops/attention_sm90.py
+index c1bbac6885..69d261a820 100644
+--- a/vllm/models/inkling2/nvidia/ops/attention_sm90.py
++++ b/vllm/models/inkling2/nvidia/ops/attention_sm90.py
+@@ -16,6 +16,7 @@ holds for every replay of a CUDA graph.
+ 
+ import torch
+ 
++from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ 
+ # The query tile of tml_fa4 that shears the relative logits.
+@@ -266,6 +267,32 @@ def rel_attention(
+     drafting; a single split); `MODE_PARTIAL` the fp32 `out`
+     `(S, T, H, D)` and log2 `lse` `(S, T, H)` partials.
+     """
++    if (
++        current_platform.is_device_capability(80, device_id=key_cache.device.index or 0)
++        and rel_logits is not None
++        and key_cache.dtype in (torch.bfloat16, torch.float16)
++    ):
++        from .attention_sm80 import rel_attention_sm80
++
++        rel_attention_sm80(
++            q,
++            key_cache,
++            value_cache,
++            out,
++            lse,
++            rel_logits,
++            gate,
++            sinks,
++            block_table=block_table,
++            cache_seqlens=cache_seqlens,
++            cu_seqlens_q=cu_seqlens_q,
++            max_query_len=max_query_len,
++            softmax_scale=softmax_scale,
++            window=window,
++            num_splits=num_splits,
++            mode=mode,
++        )
++        return
+     num_tokens, num_heads, head_dim = q.shape
+     page, num_kv_heads = key_cache.shape[1:3]
+     group = num_heads // num_kv_heads
+-- 
+2.56.1
+

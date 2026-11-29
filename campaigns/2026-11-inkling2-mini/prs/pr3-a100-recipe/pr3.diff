@@ -1,0 +1,66 @@
+diff --git a/recipes/models/thinkingmachines/Inkling-2-Mini.yaml b/recipes/models/thinkingmachines/Inkling-2-Mini.yaml
+index cedb989074..9a1fb27592 100644
+--- a/recipes/models/thinkingmachines/Inkling-2-Mini.yaml
++++ b/recipes/models/thinkingmachines/Inkling-2-Mini.yaml
+@@ -5,7 +5,7 @@ meta:
+   provider: "Thinking Machines Lab"
+   description: "Looped multimodal (text and image in, text out) MoE from Thinking Machines Lab with 26B total and 3.5B active parameters and up to 1M context: its 12 middle layers run three passes per token, each with its own KV cache and gated messages from the previous pass. Bundles a DSpark speculator."
+   date_added: 2026-11-20
+-  date_updated: 2026-11-27
++  date_updated: 2026-11-28
+   difficulty: intermediate
+   tasks:
+     - multimodal
+@@ -113,14 +113,15 @@ guide: |
+ 
+   ## Configurations
+ 
+-  Inkling 2 Mini runs on NVIDIA Blackwell (B200, GB200, B300, GB300), Hopper (H100, H200) and
+-  DGX Spark, and is verified on GB200, B300, GB300, H100, H200 and DGX Spark. The configurations
+-  below were verified on GB200 with DSpark and the reasoning parser enabled:
++  Inkling 2 Mini runs on NVIDIA Blackwell (B200, GB200, B300, GB300), Hopper (H100, H200),
++  Ampere (A100 80 GB), and DGX Spark, and is verified on GB200, B300, GB300, H100, H200,
++  A100 80 GB, and DGX Spark. The configurations below were verified on GB200 with DSpark and the
++  reasoning parser enabled:
+ 
+   - **One GPU, TP1:** the full 1,048,576-token context (a GB200 holds about 1.8 concurrent
+     1M-token requests). This is the most efficient way to serve the model; TP4 gives lower
+-    output throughput per GPU. On H100 and DGX Spark, the recipe caps the context at 262,144
+-    tokens to fit in memory.
++    output throughput per GPU. On H100, A100, and DGX Spark, the recipe caps the context at
++    262,144 tokens to fit in memory.
+ 
+   On one GPU, the KV cache bounds the number of concurrent long sessions: with 32K, 64K and
+   128K-token sessions, about 45, 32 and 20 sessions run at 100 tokens/s per user.
+@@ -130,6 +131,31 @@ guide: |
+ 
+   Tool calling uses the `inkling` tool-call parser (opt-in above).
+ 
++  ### NVIDIA A100 80 GB (SM80, TP1)
++
++  Verified on a single NVIDIA A100 80 GB PCIe (CUDA 13.0, `vllm/vllm-openai:nightly`) with
++  BF16 KV cache, DSpark speculative decoding, reasoning, and tool calling enabled. Leave
++  `--gpu-memory-utilization` unset so vLLM's default extensible KV cache sizes itself from
++  measured free memory after CUDA graph capture (assuming dedicated GPU use):
++
++  ```bash
++  vllm serve thinkingmachines/Inkling-2-Mini \
++    --max-model-len 262144 \
++    --max-num-seqs 32 \
++    --reasoning-parser inkling \
++    --enable-auto-tool-choice \
++    --tool-call-parser inkling \
++    --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
++  ```
++
++  With `--gpu-memory-utilization` unset and `--max-num-seqs 32`, startup commits ~54.7 GiB to
++  the extensible KV cache and reports ~1,069K KV-cache tokens (**4.08x** estimated max
++  concurrency at 262K context; leave `--max-num-batched-tokens` at default `2048` to avoid
++  extra conv-state admission padding). At `--max-model-len 131072 --max-num-seqs 64`, startup
++  reports ~799K KV-cache tokens with DSpark (~950K without DSpark). On short explanatory
++  prompts (256-token outputs) under the 262K command above, measured throughput is ~140 output
++  tok/s at `c=1` (~7.3 ms median TPOT) and ~381 output tok/s at `c=4` (~9.6 ms median TPOT).
++
+   ## Client Usage
+ 
+   ```python
