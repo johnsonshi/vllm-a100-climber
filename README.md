@@ -22,8 +22,8 @@ A lightweight harness, guardrail framework, and campaign workbench for discoveri
 
 ## Shipped Upstream Results
 - **Campaign `2026-11-inkling2-mini`:**
-  - **Part 1 (`vllm-project/vllm#70581`):** Exact-SM80 FP8 (E4M3) KV cache (+44–58% extensible KV capacity, up to `1.69M` tokens @ 262K; fixes failing A100 test on `main`) + verified A100 80 GB recipe docs.
-  - **Part 2 (`vllm-project/vllm#70582`):** Isolated SM80 BF16/FP16 Triton relative-bias attention (`ops/attention_sm80.py`) & split-KV prefill (`1.92×` `128@64K` cached-prefix forward; eliminates `4.18M` local-memory sectors on verify).
+  - **Part 1 (`vllm-project/vllm#70581`):** Ampere & Ada (SM80/SM86/SM89) opt-in FP8 (E4M3FN) KV cache (`+21.7%` at `mnbt=8192` to `+44.4–58.2%` at `mnbt=2048`, up to `1.69M` tokens @ 262K; `1.30x–1.39x` A100 decode/verify NCU; fixes failing Ampere test on `main`) + concise Ampere/Ada recipe update.
+  - **Part 2 (`vllm-project/vllm#70582`):** Exact-SM80 BF16/FP16 Triton relative-bias attention fast path inside `ops/attention_sm90.py` & split-KV prefill (`1.92×` `128@64K` cached-prefix forward; eliminates `4.18M` local-memory sectors on verify).
 
 ## Setup
 
